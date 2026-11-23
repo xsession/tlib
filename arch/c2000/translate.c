@@ -338,14 +338,13 @@ int gen_intermediate_code(CPUState *env, DisasContextBase *base)
 /* gen_intermediate_code_epilogue                                      */
 /* ------------------------------------------------------------------ */
 
-uint32_t gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
+void gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
 {
     DisasContext *dc = (DisasContext *)base;
 
     if(!dc->base.is_jmp) {
         gen_goto_tb(dc->base.tb, 0, dc->base.pc, dc->base.pc);
     }
-    return 0;
 }
 
 /* ------------------------------------------------------------------ */
