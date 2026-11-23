@@ -525,7 +525,7 @@ READ_CONFIG(revidr_el1,        revidr)
 READ_CONFIG(mpuir,             mpuir)
 READ_CONFIG(hmpuir,            hmpuir)
 
-ARMCPRegInfo aarch32_registers[] = {
+ARMCPRegInfo common_registers[] = {
     // The params are:  name              cp, op1, crn, crm, op2, el, extra_type, ...
     ARM32_CP_REG_DEFINE(ACTLR,            15,   0,   1,   0,   1,   1, RW)  // Auxiliary Control Register
     ARM32_CP_REG_DEFINE(ACTLR2,           15,   0,   1,   0,   3,   1, RW)  // Auxiliary Control Register 2
@@ -553,15 +553,8 @@ ARMCPRegInfo aarch32_registers[] = {
     ARM32_CP_REG_DEFINE(CCSIDR,           15,   1,   0,   0,   0,   1, RW, READFN(ccsidr_el1))  // Current Cache Size ID Register
     ARM32_CP_REG_DEFINE(CCSIDR2,          15,   1,   0,   0,   2,   1, RW, READFN(ccsidr2_el1))  // Current Cache Size ID Register 2
     ARM32_CP_REG_DEFINE(CLIDR,            15,   1,   0,   0,   1,   1, RW, READFN(clidr_el1))  // Cache Level ID Register
-    ARM32_CP_REG_DEFINE(CNTFRQ,           15,   0,  14,   0,   0,   0, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Frequency register
-    ARM32_CP_REG_DEFINE(CNTHCTL,          15,   4,  14,   1,   0,   2, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Hyp Control register
-    ARM32_CP_REG_DEFINE(CNTHP_CTL,        15,   4,  14,   2,   1,   2, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Hyp Physical Timer Control register
-    ARM32_CP_REG_DEFINE(CNTHP_TVAL,       15,   4,  14,   2,   0,   2, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Hyp Physical Timer Timer Value register
     ARM32_CP_REG_DEFINE(CNTKCTL,          15,   0,  14,   1,   0,   1, RW | GTIMER)  // Counter-timer Kernel Control register
-    ARM32_CP_REG_DEFINE(CNTP_CTL,         15,   0,  14,   2,   1,   0, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Physical Timer Control register
-    ARM32_CP_REG_DEFINE(CNTP_TVAL,        15,   0,  14,   2,   0,   0, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Physical Timer Timer Value register
-    ARM32_CP_REG_DEFINE(CNTV_CTL,         15,   0,  14,   3,   1,   0, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Virtual Timer Control register
-    ARM32_CP_REG_DEFINE(CNTV_TVAL,        15,   0,  14,   3,   0,   0, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Virtual Timer Timer Value register
+
     ARM32_CP_REG_DEFINE(CONTEXTIDR,       15,   0,  13,   0,   1,   1, RW, FIELD(cp15.contextidr_ns))  // Context ID Register
     ARM32_CP_REG_DEFINE(CPACR,            15,   0,   1,   0,   2,   1, RW, FIELD(cp15.cpacr_el1))  // Architectural Feature Access Control Register
     ARM32_CP_REG_DEFINE(CSSELR,           15,   2,   0,   0,   0,   1, RW, FIELD(cp15.csselr_ns))  // Cache Size Selection Register
@@ -974,6 +967,97 @@ ARMCPRegInfo aarch32_registers[] = {
      */
 };
 
+ARMCPRegInfo aarch32_only_registers[] = {
+    ARM32_CP_REG_DEFINE(CNTFRQ,           15,   0,  14,   0,   0,   0, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Frequency register
+    ARM32_CP_REG_DEFINE(CNTHCTL,          15,   4,  14,   1,   0,   2, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Hyp Control register
+    ARM32_CP_REG_DEFINE(CNTHP_CTL,        15,   4,  14,   2,   1,   2, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Hyp Physical Timer Control register
+    ARM32_CP_REG_DEFINE(CNTHP_TVAL,       15,   4,  14,   2,   0,   2, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Hyp Physical Timer Timer Value register
+    ARM32_CP_REG_DEFINE(CNTP_CTL,         15,   0,  14,   2,   1,   0, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Physical Timer Control register
+    ARM32_CP_REG_DEFINE(CNTP_TVAL,        15,   0,  14,   2,   0,   0, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Physical Timer Timer Value register
+    ARM32_CP_REG_DEFINE(CNTV_CTL,         15,   0,  14,   3,   1,   0, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Virtual Timer Control register
+    ARM32_CP_REG_DEFINE(CNTV_TVAL,        15,   0,  14,   3,   0,   0, RW | GTIMER, RW_FNS(generic_timer_aarch32_32))  // Counter-timer Virtual Timer Timer Value register
+};
+/* TLBI helpers */
+
+typedef enum {
+    TLBI_IS,
+    TLBI_NS,
+    TLBI_OS,
+} TLBIShareability;
+
+static inline uint16_t tlbi_get_mmu_indexes_mask(CPUState *env, const ARMCPRegInfo *ri)
+{
+    uint16_t el1_map, el2_map;
+    if(arm_is_secure_below_el3(env)) {
+        el1_map = ARMMMUIdxBit_SE10_1 | ARMMMUIdxBit_SE10_1_PAN | ARMMMUIdxBit_SE10_0;
+        el2_map = ARMMMUIdxBit_SE20_2 | ARMMMUIdxBit_SE20_2_PAN | ARMMMUIdxBit_SE20_0;
+    } else {
+        el1_map = ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN | ARMMMUIdxBit_E10_0;
+        el2_map = ARMMMUIdxBit_E20_2 | ARMMMUIdxBit_E20_2_PAN | ARMMMUIdxBit_E20_0;
+    }
+
+    //  Fortunately the instruction's min. access EL matches the target EL, e.g. it's 2 for VAE2.
+    uint32_t tlbi_target_el = ARM_CP_GET_MIN_EL(ri->type);
+    switch(tlbi_target_el) {
+        case 1:
+            return arm_is_el2_enabled(env) && are_hcr_e2h_and_tge_set(arm_hcr_el2_eff(env)) ? el2_map : el1_map;
+        case 2:
+            return el2_map;
+        case 3:
+            return ARMMMUIdxBit_SE3;
+        default:
+            tlib_assert_not_reached();
+    }
+}
+
+TLBIShareability tlbi_get_shareability(CPUState *env, const ARMCPRegInfo *ri)
+{
+    if(strstr(ri->name, "IS") != NULL) {
+        return TLBI_IS;
+    } else if(strstr(ri->name, "OS") != NULL) {
+        return TLBI_OS;
+    } else {
+        //  The HCR_EL2's FB bit forces inner shareability for EL1.
+        if((arm_current_el(env) == 1) && (arm_hcr_el2_eff(env) & HCR_FB)) {
+            return TLBI_IS;
+        }
+        return TLBI_NS;
+    }
+}
+
+void tlbi_print_stub_logs(CPUState *env, const ARMCPRegInfo *ri)
+{
+    TLBIShareability tlbi_shareability = tlbi_get_shareability(env, ri);
+    if(tlbi_shareability != TLBI_NS) {
+        tlib_printf(LOG_LEVEL_DEBUG, "[%s] %s Shareable domain not implemented yet; falling back to normal variant", ri->name,
+                    tlbi_shareability == TLBI_IS ? "Inner" : "Outer");
+    }
+}
+
+WRITE_FUNCTION(64, ic_ialluis, helper_invalidate_dirty_addresses_shared(env))
+
+//  TODO: Implement remaining TLBI instructions.
+WRITE_FUNCTION(64, tlbi_flush_all, {
+    tlib_printf(LOG_LEVEL_DEBUG, "[%s] Using TLBI stub, forcing full flush", info->name);
+
+    tlb_flush(env, 1, true);
+})
+
+WRITE_FUNCTION(64, tlbi_va, {
+    tlbi_print_stub_logs(env, info);
+
+    uint64_t pageaddr = sextract64(value << 12, 0, 56);
+    uint32_t indexes_mask = tlbi_get_mmu_indexes_mask(env, info);
+    tlb_flush_page_masked(env, pageaddr, indexes_mask, true);
+})
+
+WRITE_FUNCTION(64, tlbi_vmall, {
+    tlbi_print_stub_logs(env, info);
+
+    uint16_t indexes_mask = tlbi_get_mmu_indexes_mask(env, info);
+    tlb_flush_masked(env, indexes_mask);
+})
+
 ARMCPRegInfo aarch32_instructions[] = {
     // The params are:  name              cp, op1, crn, crm, op2, el, extra_type, ...
     ARM32_CP_REG_DEFINE(ATS12NSOPR,       15,   0,   7,   8,   4,   2, WO | INSTRUCTION)  // Address Translate Stages 1 and 2 Non-secure Only PL1 Read
@@ -988,7 +1072,8 @@ ARMCPRegInfo aarch32_instructions[] = {
     ARM32_CP_REG_DEFINE(ATS1CUW,          15,   0,   7,   8,   3,   1, WO | INSTRUCTION)  // Address Translate Stage 1 Current state Unprivileged Write
     ARM32_CP_REG_DEFINE(ATS1HR,           15,   4,   7,   8,   0,   2, WO | INSTRUCTION)  // Address Translate Stage 1 Hyp mode Read
     ARM32_CP_REG_DEFINE(ATS1HW,           15,   4,   7,   8,   1,   2, WO | INSTRUCTION)  // Address Translate Stage 1 Hyp mode Write
-    ARM32_CP_REG_DEFINE(BPIALL,           15,   0,   7,   5,   6,   1, WO | INSTRUCTION)  // Branch Predictor Invalidate All
+    // TODO: TGAU: #93594 TLB flush shouldn't be necessary, but Linux userspace after fork breaks without this
+    ARM32_CP_REG_DEFINE(BPIALL,           15,   0,   7,   5,   6,   1, WO | INSTRUCTION, WRITEFN(tlbi_flush_all))  // Branch Predictor Invalidate All
     ARM32_CP_REG_DEFINE(BPIALLIS,         15,   0,   7,   1,   6,   1, WO | INSTRUCTION)  // Branch Predictor Invalidate All, Inner Shareable
     ARM32_CP_REG_DEFINE(BPIMVA,           15,   0,   7,   5,   7,   1, WO | INSTRUCTION)  // Branch Predictor Invalidate by VA
     ARM32_CP_REG_DEFINE(CFPRCTX,          15,   0,   7,   3,   4,   0, WO | INSTRUCTION)  // Control Flow Prediction Restriction by Context
@@ -1013,13 +1098,13 @@ ARMCPRegInfo aarch32_instructions[] = {
     ARM32_CP_REG_DEFINE(ITLBIALL,         15,   0,   8,   5,   0,   1, WO | INSTRUCTION)  // Instruction TLB Invalidate All
     ARM32_CP_REG_DEFINE(ITLBIASID,        15,   0,   8,   5,   2,   1, WO | INSTRUCTION)  // Instruction TLB Invalidate by ASID match
     ARM32_CP_REG_DEFINE(ITLBIMVA,         15,   0,   8,   5,   1,   1, WO | INSTRUCTION)  // Instruction TLB Invalidate by VA
-    ARM32_CP_REG_DEFINE(TLBIALL,          15,   0,   8,   7,   0,   1, WO | INSTRUCTION)  // TLB Invalidate All
+    ARM32_CP_REG_DEFINE(TLBIALL,          15,   0,   8,   7,   0,   1, WO | INSTRUCTION, WRITEFN(tlbi_flush_all))  // TLB Invalidate All
     ARM32_CP_REG_DEFINE(TLBIALLH,         15,   4,   8,   7,   0,   2, WO | INSTRUCTION)  // TLB Invalidate All, Hyp mode
     ARM32_CP_REG_DEFINE(TLBIALLHIS,       15,   4,   8,   3,   0,   2, WO | INSTRUCTION)  // TLB Invalidate All, Hyp mode, Inner Shareable
-    ARM32_CP_REG_DEFINE(TLBIALLIS,        15,   0,   8,   3,   0,   1, WO | INSTRUCTION)  // TLB Invalidate All, Inner Shareable
+    ARM32_CP_REG_DEFINE(TLBIALLIS,        15,   0,   8,   3,   0,   1, WO | INSTRUCTION, WRITEFN(tlbi_flush_all))  // TLB Invalidate All, Inner Shareable
     ARM32_CP_REG_DEFINE(TLBIALLNSNH,      15,   4,   8,   7,   4,   2, WO | INSTRUCTION)  // TLB Invalidate All, Non-Secure Non-Hyp
     ARM32_CP_REG_DEFINE(TLBIALLNSNHIS,    15,   4,   8,   3,   4,   2, WO | INSTRUCTION)  // TLB Invalidate All, Non-Secure Non-Hyp, Inner Shareable
-    ARM32_CP_REG_DEFINE(TLBIASID,         15,   0,   8,   7,   2,   1, WO | INSTRUCTION)  // TLB Invalidate by ASID match
+    ARM32_CP_REG_DEFINE(TLBIASID,         15,   0,   8,   7,   2,   1, WO | INSTRUCTION, WRITEFN(tlbi_flush_all))  // TLB Invalidate by ASID match
     ARM32_CP_REG_DEFINE(TLBIASIDIS,       15,   0,   8,   3,   2,   1, WO | INSTRUCTION)  // TLB Invalidate by ASID match, Inner Shareable
     ARM32_CP_REG_DEFINE(TLBIIPAS2,        15,   4,   8,   4,   1,   2, WO | INSTRUCTION)  // TLB Invalidate by Intermediate Physical Address, Stage 2
     ARM32_CP_REG_DEFINE(TLBIIPAS2IS,      15,   4,   8,   0,   1,   2, WO | INSTRUCTION)  // TLB Invalidate by Intermediate Physical Address, Stage 2, Inner Shareable
@@ -1027,7 +1112,7 @@ ARMCPRegInfo aarch32_instructions[] = {
     ARM32_CP_REG_DEFINE(TLBIIPAS2LIS,     15,   4,   8,   0,   5,   2, WO | INSTRUCTION)  // TLB Invalidate by Intermediate Physical Address, Stage 2, Last level, Inner Shareable
     ARM32_CP_REG_DEFINE(TLBIMVA,          15,   0,   8,   7,   1,   1, WO | INSTRUCTION)  // TLB Invalidate by VA
     ARM32_CP_REG_DEFINE(TLBIMVAA,         15,   0,   8,   7,   3,   1, WO | INSTRUCTION)  // TLB Invalidate by VA, All ASID
-    ARM32_CP_REG_DEFINE(TLBIMVAAIS,       15,   0,   8,   3,   3,   1, WO | INSTRUCTION)  // TLB Invalidate by VA, All ASID , Inner Shareable
+    ARM32_CP_REG_DEFINE(TLBIMVAAIS,       15,   0,   8,   3,   3,   1, WO | INSTRUCTION, WRITEFN(tlbi_flush_all))  // TLB Invalidate by VA, All ASID , Inner Shareable
     ARM32_CP_REG_DEFINE(TLBIMVAAL,        15,   0,   8,   7,   7,   1, WO | INSTRUCTION)  // TLB Invalidate by VA, All ASID , Last level
     ARM32_CP_REG_DEFINE(TLBIMVAALIS,      15,   0,   8,   3,   7,   1, WO | INSTRUCTION)  // TLB Invalidate by VA, All ASID , Last level, Inner Shareable
     ARM32_CP_REG_DEFINE(TLBIMVAH,         15,   4,   8,   7,   1,   2, WO | INSTRUCTION)  // TLB Invalidate by VA, Hyp mode
@@ -1639,87 +1724,6 @@ ARMCPRegInfo aarch64_registers[] = {
 };
 // clang-format on
 
-/* TLBI helpers */
-
-typedef enum {
-    TLBI_IS,
-    TLBI_NS,
-    TLBI_OS,
-} TLBIShareability;
-
-static inline uint16_t tlbi_get_mmu_indexes_mask(CPUState *env, const ARMCPRegInfo *ri)
-{
-    uint16_t el1_map, el2_map;
-    if(arm_is_secure_below_el3(env)) {
-        el1_map = ARMMMUIdxBit_SE10_1 | ARMMMUIdxBit_SE10_1_PAN | ARMMMUIdxBit_SE10_0;
-        el2_map = ARMMMUIdxBit_SE20_2 | ARMMMUIdxBit_SE20_2_PAN | ARMMMUIdxBit_SE20_0;
-    } else {
-        el1_map = ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN | ARMMMUIdxBit_E10_0;
-        el2_map = ARMMMUIdxBit_E20_2 | ARMMMUIdxBit_E20_2_PAN | ARMMMUIdxBit_E20_0;
-    }
-
-    //  Fortunately the instruction's min. access EL matches the target EL, e.g. it's 2 for VAE2.
-    uint32_t tlbi_target_el = ARM_CP_GET_MIN_EL(ri->type);
-    switch(tlbi_target_el) {
-        case 1:
-            return arm_is_el2_enabled(env) && are_hcr_e2h_and_tge_set(arm_hcr_el2_eff(env)) ? el2_map : el1_map;
-        case 2:
-            return el2_map;
-        case 3:
-            return ARMMMUIdxBit_SE3;
-        default:
-            tlib_assert_not_reached();
-    }
-}
-
-TLBIShareability tlbi_get_shareability(CPUState *env, const ARMCPRegInfo *ri)
-{
-    if(strstr(ri->name, "IS") != NULL) {
-        return TLBI_IS;
-    } else if(strstr(ri->name, "OS") != NULL) {
-        return TLBI_OS;
-    } else {
-        //  The HCR_EL2's FB bit forces inner shareability for EL1.
-        if((arm_current_el(env) == 1) && (arm_hcr_el2_eff(env) & HCR_FB)) {
-            return TLBI_IS;
-        }
-        return TLBI_NS;
-    }
-}
-
-void tlbi_print_stub_logs(CPUState *env, const ARMCPRegInfo *ri)
-{
-    TLBIShareability tlbi_shareability = tlbi_get_shareability(env, ri);
-    if(tlbi_shareability != TLBI_NS) {
-        tlib_printf(LOG_LEVEL_DEBUG, "[%s] %s Shareable domain not implemented yet; falling back to normal variant", ri->name,
-                    tlbi_shareability == TLBI_IS ? "Inner" : "Outer");
-    }
-}
-
-WRITE_FUNCTION(64, ic_ialluis, helper_invalidate_dirty_addresses_shared(env))
-
-//  TODO: Implement remaining TLBI instructions.
-WRITE_FUNCTION(64, tlbi_flush_all, {
-    tlib_printf(LOG_LEVEL_DEBUG, "[%s] Using TLBI stub, forcing full flush", info->name);
-
-    tlb_flush(env, 1, true);
-})
-
-WRITE_FUNCTION(64, tlbi_va, {
-    tlbi_print_stub_logs(env, info);
-
-    uint64_t pageaddr = sextract64(value << 12, 0, 56);
-    uint32_t indexes_mask = tlbi_get_mmu_indexes_mask(env, info);
-    tlb_flush_page_masked(env, pageaddr, indexes_mask, true);
-})
-
-WRITE_FUNCTION(64, tlbi_vmall, {
-    tlbi_print_stub_logs(env, info);
-
-    uint16_t indexes_mask = tlbi_get_mmu_indexes_mask(env, info);
-    tlb_flush_masked(env, indexes_mask);
-})
-
 // clang-format off
 ARMCPRegInfo aarch64_instructions[] = {
     // The params are:   name                   op0, op1, crn, crm, op2, el, extra_type, ...
@@ -1944,12 +1948,33 @@ void cp_reg_add(CPUState *env, ARMCPRegInfo *reg_info)
     cp_reg_add_with_key(env, env->cp_regs, key, reg_info);
 }
 
+//  TODO: TGAU: XXX_FUNCTION(32, ...) doesn't work
+WRITE_FUNCTION(64, cp14_c6_teecr, {
+    value &= 1;
+    if(env->teecr != value) {
+        env->teecr = value;
+        tb_flush(env);
+    }
+})
+READ_FUNCTION(64, cp14_c6_teecr, env->teecr)
+
 /* Implementation defined registers.
  *
  * The 'op0' field is always 3 and 'crn' can only be either 11 or 15.
  */
 
 // clang-format off
+ARMCPRegInfo cortex_a9_regs[] =
+{
+    // The params are:  name                 cp, op1, crn, crm, op2, el, extra_type, ...
+    ARM32_CP_REG_DEFINE(TEECR,               14,   6,   0,   0,   0,  1,  RW | ARM_CP_FORCE_TB_END, RW_FNS(cp14_c6_teecr)) // Thumb EE Configuration Register
+    ARM32_CP_REG_DEFINE(TEEHBR,              14,   6,   1,   0,   0,  1,  RW, FIELD(teehbr))                               // Thumb EE Handler Base Register
+    ARM32_CP_REG_DEFINE(PCR,                 15,   0,  15,   0,   0,  1,  RW | IGNORED)                                    // Power Control Register
+    // TODO: TGAU: #93964 ARM implementation delegates this outside of tlib, but it resolves to 0xf8f00000 for Zynq-7000/Zedboard
+    // It should also be RW.
+    ARM32_CP_REG_DEFINE(CBAR,                15,   4,  15,   0,   0,  1,  RO, FIELD(cp15.c15_config_base_address), RESETVALUE(0xf8f00000))
+};
+
 ARMCPRegInfo cortex_a53_regs[] =
 {
     // The params are:   name           op0, op1, crn, crm, op2, el, extra_type, ...
@@ -2210,6 +2235,9 @@ ARMCPRegInfo mpu_registers[] = {
 void add_implementation_defined_registers(CPUState *env, uint32_t cpu_model_id)
 {
     switch(cpu_model_id) {
+        case ARM_CPUID_CORTEXA9:
+            cp_regs_add(env, cortex_a9_regs, ARM_CP_ARRAY_COUNT(cortex_a9_regs));
+            break;
         case ARM_CPUID_CORTEXA53:
             cp_regs_add(env, cortex_a53_regs, ARM_CP_ARRAY_COUNT(cortex_a53_regs));
             break;
@@ -2239,6 +2267,8 @@ void add_implementation_defined_registers(CPUState *env, uint32_t cpu_model_id)
 uint32_t get_implementation_defined_registers_count(uint32_t cpu_model_id)
 {
     switch(cpu_model_id) {
+        case ARM_CPUID_CORTEXA9:
+            return ARM_CP_ARRAY_COUNT(cortex_a9_regs);
         case ARM_CPUID_CORTEXA53:
             return ARM_CP_ARRAY_COUNT(cortex_a53_regs);
         case ARM_CPUID_CORTEXA55:
@@ -2265,24 +2295,28 @@ void entry_remove_callback(TTable_entry *entry)
 
 void system_instructions_and_registers_init(CPUState *env, uint32_t cpu_model_id)
 {
-    uint32_t ttable_size = ARM_CP_ARRAY_COUNT(aarch32_instructions) + ARM_CP_ARRAY_COUNT(aarch32_registers);
+    uint32_t ttable_size = ARM_CP_ARRAY_COUNT(aarch32_instructions) + ARM_CP_ARRAY_COUNT(common_registers);
     ttable_size += get_implementation_defined_registers_count(cpu_model_id);
     if(arm_feature(env, ARM_FEATURE_PMSA)) {
         ttable_size += ARM_CP_ARRAY_COUNT(mpu_registers);
     }
     if(arm_feature(env, ARM_FEATURE_AARCH64)) {
         ttable_size += ARM_CP_ARRAY_COUNT(aarch64_instructions) + ARM_CP_ARRAY_COUNT(aarch64_registers);
+    } else {
+        ttable_size += ARM_CP_ARRAY_COUNT(aarch32_only_registers);
     }
     env->cp_regs = ttable_create(ttable_size, entry_remove_callback, ttable_compare_key_uint32);
 
     cp_regs_add(env, aarch32_instructions, ARM_CP_ARRAY_COUNT(aarch32_instructions));
-    cp_regs_add(env, aarch32_registers, ARM_CP_ARRAY_COUNT(aarch32_registers));
+    cp_regs_add(env, common_registers, ARM_CP_ARRAY_COUNT(common_registers));
 
     add_implementation_defined_registers(env, cpu_model_id);
 
     if(arm_feature(env, ARM_FEATURE_AARCH64)) {
         cp_regs_add(env, aarch64_instructions, ARM_CP_ARRAY_COUNT(aarch64_instructions));
         cp_regs_add(env, aarch64_registers, ARM_CP_ARRAY_COUNT(aarch64_registers));
+    } else {
+        cp_regs_add(env, aarch32_only_registers, ARM_CP_ARRAY_COUNT(aarch32_only_registers));
     }
 
     if(arm_feature(env, ARM_FEATURE_PMSA)) {

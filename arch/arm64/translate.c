@@ -3450,22 +3450,6 @@ static void gen_srshr16_i64(TCGv_i64 d, TCGv_i64 a, int64_t sh)
     tcg_temp_free_i64(t);
 }
 
-static void gen_srshr32_i32(TCGv_i32 d, TCGv_i32 a, int32_t sh)
-{
-    TCGv_i32 t;
-
-    /* Handle shift by the input size for the benefit of trans_SRSHR_ri */
-    if(sh == 32) {
-        tcg_gen_movi_i32(d, 0);
-        return;
-    }
-    t = tcg_temp_new_i32();
-    tcg_gen_extract_i32(t, a, sh - 1, 1);
-    tcg_gen_sari_i32(d, a, sh);
-    tcg_gen_add_i32(d, d, t);
-    tcg_temp_free_i32(t);
-}
-
 static void gen_srshr_vec(unsigned vece, TCGv_vec d, TCGv_vec a, int64_t sh)
 {
     TCGv_vec t = tcg_temp_new_vec_matching(d);
@@ -3627,22 +3611,6 @@ static void gen_urshr16_i64(TCGv_i64 d, TCGv_i64 a, int64_t sh)
     tcg_gen_vec_shr16i_i64(d, a, sh);
     tcg_gen_vec_add16_i64(d, d, t);
     tcg_temp_free_i64(t);
-}
-
-static void gen_urshr32_i32(TCGv_i32 d, TCGv_i32 a, int32_t sh)
-{
-    TCGv_i32 t;
-
-    /* Handle shift by the input size for the benefit of trans_URSHR_ri */
-    if(sh == 32) {
-        tcg_gen_extract_i32(d, a, sh - 1, 1);
-        return;
-    }
-    t = tcg_temp_new_i32();
-    tcg_gen_extract_i32(t, a, sh - 1, 1);
-    tcg_gen_shri_i32(d, a, sh);
-    tcg_gen_add_i32(d, d, t);
-    tcg_temp_free_i32(t);
 }
 
 static void gen_urshr_vec(unsigned vece, TCGv_vec d, TCGv_vec a, int64_t shift)
@@ -5060,15 +5028,14 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2, TCGv_i
     }
     tcg_temp_free_i32(t1);
     tcg_temp_free(taddr);
-    tcg_gen_movi_i32(cpu_R[rd], 0);
-    tcg_temp_free_i32(t0);
-
-    //  Didn't branch to fail block, this means STREX should perform the store.
+    //  Didn't branch to fail block, this means STREX performed the store.
     //  The ARMv8-A architecture reference manual states that:
     //      STREX clears the global monitor only if the STREX updates memory.
     //
     //  This means the hash table reservation is invalidated only at this point.
     gen_store_table_set(cpu, addr);
+    tcg_gen_movi_i32(cpu_R[rd], 0);
+    tcg_temp_free_i32(t0);
     tcg_gen_br(done);
 
     gen_set_label(fail);
@@ -9016,6 +8983,14 @@ static bool trans_CSEL(DisasContext *s, arg_CSEL *a)
 
 static void disas_arm_insn(DisasContext *s, unsigned int insn)
 {
+    if(insn == 0x0) {
+        /* Zero is equivalent to `andeq   r0, r0, r0` which is a NOP.
+         * Translating would result in generating a conditional label. When executing unitialized memory,
+         * this can easily result in exceeding TCG_MAX_LABELS and causing a TCG abort.
+         */
+        return;
+    }
+
     unsigned int cond = insn >> 28;
 
     /* M variants do not implement ARM mode; this must raise the INVSTATE

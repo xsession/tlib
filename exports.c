@@ -81,6 +81,9 @@ void tlib_try_interrupt_translation_block(void)
             case TB_INTERRUPT_EXCLUDE_LAST_INSTRUCTION:
                 interrupt_current_translation_block(cpu, EXCP_WATCHPOINT);
                 break;
+            case TB_INTERRUPT_SYNCHRONOUS_EXCEPTION:
+                interrupt_current_translation_block_from_current_instruction(cpu, cpu->tb_interrupt_exception_from_callback);
+                break;
             default:
                 tlib_abort("Unhandled translation block interrupt condition. Aborting!");
                 break;
@@ -265,7 +268,7 @@ int32_t tlib_atomic_memory_state_init(uintptr_t atomic_memory_state_ptr, int32_t
 EXC_INT_2(int32_t, tlib_atomic_memory_state_init, uintptr_t, atomic_memory_state_ptr, int32_t, atomic_id)
 
 /* Must be called after tlib_atomic_memory_state_init */
-int32_t tlib_store_table_init(uintptr_t store_table_ptr, uint8_t store_table_bits, int32_t after_deserialization)
+int32_t tlib_store_table_init(uintptr_t store_table_ptr, uint8_t store_table_bits)
 {
     tlib_assert(cpu->atomic_id != -1);
     //  The size of a single table entry is 8 bytes,
@@ -275,13 +278,13 @@ int32_t tlib_store_table_init(uintptr_t store_table_ptr, uint8_t store_table_bit
 
     cpu->store_table_bits = store_table_bits;
     cpu->store_table = (store_table_entry_t *)store_table_ptr;
-    initialize_store_table(cpu->store_table, cpu->store_table_bits, !!after_deserialization);
+    calculate_hst_mask(cpu);
 
     //  Use the same id as the atomic memory state, since hst behaves similarly.
     return cpu->atomic_id;
 }
 
-EXC_INT_3(int32_t, tlib_store_table_init, uintptr_t, store_table_ptr, uint64_t, store_table_bits, int32_t, after_deserialization)
+EXC_INT_2(int32_t, tlib_store_table_init, uintptr_t, store_table_ptr, uint64_t, store_table_bits)
 
 void tlib_dispose()
 {
@@ -900,16 +903,19 @@ void tlib_enable_guest_profiler(int value)
 }
 EXC_VOID_1(tlib_enable_guest_profiler, int32_t, value)
 
-uint32_t tlib_get_current_tb_disas_flags()
+//  This function can only be called safely from the CPU thread itself
+//  (including from C# callbacks), or when the CPU is not being executed
+
+uint32_t tlib_get_disas_flags()
 {
-    if(cpu->current_tb == NULL) {
-        return 0xFFFFFFFF;
+    if(cpu->current_tb != NULL) {
+        return cpu->current_tb->disas_flags;
     }
 
-    return cpu->current_tb->disas_flags;
+    return get_disas_flags(cpu);
 }
 
-EXC_INT_0(uint32_t, tlib_get_current_tb_disas_flags)
+EXC_INT_0(uint32_t, tlib_get_disas_flags)
 
 void tlib_set_page_io_accessed(uint64_t address)
 {
@@ -1226,12 +1232,34 @@ void tlib_after_load(void *env)
 
 EXC_VOID_1(tlib_after_load, void *, env)
 
-void tlib_enable_read_cache(uint64_t access_address, uint64_t lower_access_count, uint64_t upper_access_count)
+__attribute__((weak)) void tlib_raise_bus_fault(uint32_t address, int access_type)
 {
-    configure_read_address_caching(access_address, lower_access_count, upper_access_count);
+    tlib_abortf("This architecture does not implement the bus fault. Returning -1u as a bus fault address");
 }
 
-EXC_VOID_3(tlib_enable_read_cache, uint64_t, access_address, uint64_t, lower_access_count, uint64_t, upper_access_count)
+EXC_VOID_2(tlib_raise_bus_fault, uint32_t, address, bool, access_type_store)
+
+void tlib_enable_read_cache(uint64_t access_address, uint64_t not_cached_count, uint64_t cached_count)
+{
+    configure_read_caching(access_address, not_cached_count, cached_count);
+}
+
+EXC_VOID_3(tlib_enable_read_cache, uint64_t, access_address, uint64_t, not_cached_count, uint64_t, cached_count)
+
+void tlib_enable_write_cache(uint64_t access_address, uint64_t not_cached_count, uint64_t cached_count)
+{
+    configure_write_caching(access_address, not_cached_count, cached_count);
+}
+
+EXC_VOID_3(tlib_enable_write_cache, uint64_t, access_address, uint64_t, not_cached_count, uint64_t, cached_count)
+
+__attribute__((weak)) uint64_t tlib_get_bus_fault_address()
+{
+    tlib_printf(LOG_LEVEL_WARNING, "This architecture does not implement the bus fault. Returning -1u as a bus fault address");
+    return -1u;
+}
+
+EXC_INT_0(uint32_t, tlib_get_bus_fault_address)
 
 uint64_t tlib_get_cpu_state_for_memory_transaction(CPUState *env, uint64_t addr, int access_type)
 {

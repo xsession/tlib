@@ -298,6 +298,11 @@ void unmap_page(target_phys_addr_t address)
         pd->region_offset = pd->phys_offset;
         pd->phys_offset = IO_MEM_UNASSIGNED;
     }
+    if(pd->flags.was_executable_io_mem) {
+        /* The page was executable IO before memory got mapped over it. Make it executable again. */
+        pd->flags.executable_io_mem = true;
+        pd->flags.was_executable_io_mem = false;
+    }
     tlb_flush_page(cpu, address, /* from_generated: */ false);
 }
 
@@ -403,7 +408,8 @@ void cpu_exec_init(CPUState *env)
 {
     cpu = env;
     QTAILQ_INIT(&cpu->breakpoints);
-    QTAILQ_INIT(&cpu->cached_address);
+    QTAILQ_INIT(&cpu->read_cache);
+    QTAILQ_INIT(&cpu->write_cache);
 }
 
 /* Allocate a new translation block. Flush the translation buffer if
@@ -1096,21 +1102,15 @@ int cpu_breakpoint_insert(CPUState *env, target_ulong pc, int flags, CPUBreakpoi
     return 0;
 }
 
-void configure_read_address_caching(uint64_t address, uint64_t lower_address_count, uint64_t upper_address_count)
+void configure_read_caching(uint64_t address, uint64_t lower_address_count, uint64_t upper_address_count)
 {
-    if(lower_address_count == 0) {
-        tlib_abort("Lower access count to address canot be zero!");
-    }
-    if((upper_address_count > 0) && (upper_address_count <= lower_address_count)) {
-        tlib_abort("Upper access count to address has to be bigger than lower access count!");
-    }
-
     //  first, check if the address is already configured
-    CachedRegiserDescriptor *crd;
-    QTAILQ_FOREACH(crd, &env->cached_address, entry) {
+    CachedAccessDescriptor *crd;
+    QTAILQ_FOREACH(crd, &env->read_cache, entry) {
         if(crd->address == address) {
-            crd->lower_access_count = lower_address_count;
-            crd->upper_access_count = upper_address_count;
+            crd->not_cached_count = lower_address_count;
+            crd->cached_count = upper_address_count;
+            crd->access_count = 0;
             return;
         }
     }
@@ -1118,14 +1118,41 @@ void configure_read_address_caching(uint64_t address, uint64_t lower_address_cou
     //  if not, let's add it
     crd = tlib_malloc(sizeof(*crd));
 
+    crd->access_count = 0;
     crd->address = address;
-    crd->lower_access_count = lower_address_count;
-    crd->upper_access_count = upper_address_count;
+    crd->not_cached_count = lower_address_count;
+    crd->cached_count = upper_address_count;
+    crd->previous_value = 0;
 
-    QTAILQ_INSERT_TAIL(&env->cached_address, crd, entry);
+    QTAILQ_INSERT_TAIL(&env->read_cache, crd, entry);
 }
 
-void interrupt_current_translation_block(CPUState *env, int exception_type)
+void configure_write_caching(uint64_t address, uint64_t lower_address_count, uint64_t upper_address_count)
+{
+    //  first, check if the address is already configured
+    CachedAccessDescriptor *cwd;
+    QTAILQ_FOREACH(cwd, &env->write_cache, entry) {
+        if(cwd->address == address) {
+            cwd->not_cached_count = lower_address_count;
+            cwd->cached_count = upper_address_count;
+            cwd->access_count = 0;
+            return;
+        }
+    }
+
+    //  if not, let's add it
+    cwd = tlib_malloc(sizeof(*cwd));
+
+    cwd->access_count = 0;
+    cwd->address = address;
+    cwd->not_cached_count = lower_address_count;
+    cwd->cached_count = upper_address_count;
+    cwd->previous_value = 0;
+
+    QTAILQ_INSERT_TAIL(&env->write_cache, cwd, entry);
+}
+
+static void interrupt_current_translation_block_internal(CPUState *env, int exception_type, bool restore_to_current_instruction)
 {
     target_ulong pc, cs_base;
     int cpu_flags;
@@ -1135,7 +1162,7 @@ void interrupt_current_translation_block(CPUState *env, int exception_type)
 
     tb = tb_find_pc(host_pc);
     if(tb != 0) {
-        if(exception_type == EXCP_WATCHPOINT) {
+        if(restore_to_current_instruction) {
             executed_instructions = cpu_restore_state_and_restore_instructions_count(cpu, tb, host_pc, false);
         } else {
             //  To prevent some unwanted side effects caused by executing the first part of the instruction twice
@@ -1166,6 +1193,16 @@ void interrupt_current_translation_block(CPUState *env, int exception_type)
 
     env->exception_index = exception_type;
     cpu_loop_exit_without_hook(env);
+}
+
+void interrupt_current_translation_block(CPUState *env, int exception_type)
+{
+    interrupt_current_translation_block_internal(env, exception_type, exception_type == EXCP_WATCHPOINT);
+}
+
+void interrupt_current_translation_block_from_current_instruction(CPUState *env, int exception_type)
+{
+    interrupt_current_translation_block_internal(env, exception_type, true);
 }
 
 /* Remove a specific breakpoint.  */
@@ -1260,6 +1297,22 @@ void cpu_abort(CPUState *env, const char *fmt, ...)
     }
     //  **
     tlib_abort(s);
+}
+
+__attribute__((weak)) TLIB_NORETURN void arch_raise_code_fetch_abort_impl(CPUState *env, target_ulong addr, const char *reason)
+{
+    cpu_abort(env, "Trying to execute code %s at 0x" TARGET_FMT_lx "\n", reason, addr);
+    //  cpu_abort should never return
+    tlib_assert_not_reached();
+}
+
+/* Do not inline this into `get_page_addr_code` or call `arch_raise_code_fetch_abort_impl` directly from
+ * anywhere else. On PE/COFF a weak definition is emitted as an *undefined* weak external plus a
+ * fallback auxiliary symbol, which cannot satisfy a plain undefined reference coming from another object file.
+ * (patched in binutils 2.47, see https://github.com/gnutools/binutils-gdb/commit/2e2848327d8f8490f77af1a8aebf8aa3a2de588c). */
+TLIB_NORETURN void arch_raise_code_fetch_abort(CPUState *env, target_ulong addr, const char *reason)
+{
+    arch_raise_code_fetch_abort_impl(env, addr, reason);
 }
 
 static int compare_mmu_windows(const void *a, const void *b)
@@ -1795,9 +1848,12 @@ void cpu_register_physical_memory_log(target_phys_addr_t start_addr, ram_addr_t 
                 phys_offset += TARGET_PAGE_SIZE;
             }
         } else {
-            PhysPageDescFlags flags = {
-                .dirty = true,
-            };
+            PhysPageDescFlags flags = p ? p->flags : (PhysPageDescFlags) { 0 };
+            flags.dirty = true;
+            if(flags.executable_io_mem && phys_offset != IO_MEM_UNASSIGNED) {
+                flags.executable_io_mem = false;
+                flags.was_executable_io_mem = true;
+            }
             p = phys_page_alloc(addr >> TARGET_PAGE_BITS, flags);
             p->phys_offset = phys_offset;
             p->region_offset = region_offset;
@@ -1830,11 +1886,6 @@ ram_addr_t cpu_get_physical_page_desc(target_phys_addr_t addr)
 void *get_ram_ptr(ram_addr_t addr)
 {
     return tlib_guest_offset_to_host_ptr(addr);
-}
-
-ram_addr_t ram_addr_from_host(void *ptr)
-{
-    return tlib_host_ptr_to_guest_offset(ptr);
 }
 
 void notdirty_mem_writeb(void *opaque, target_phys_addr_t ram_addr, uint32_t val)

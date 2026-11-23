@@ -1,5 +1,10 @@
 #include <stdint.h>
 
+#define MPU_ENABLE_MASK      0b001
+#define MPU_PRIVDEFENA_MASK  0b100
+#define MPU_ENABLED(ctrl)    ((!!(ctrl & MPU_ENABLE_MASK)))
+#define MPU_PRIVDEFENA(ctrl) ((!!(ctrl & MPU_PRIVDEFENA_MASK)))
+
 int get_phys_addr(CPUState *env, uint32_t address, bool is_secure, int access_type, bool is_user, uint32_t *phys_ptr, int *prot,
                   target_ulong *page_size, int no_page_fault);
 
@@ -7,7 +12,7 @@ bool is_impl_def_exempt_from_attribution(uint32_t address, bool *applies_to_whol
 bool try_get_impl_def_attr_exemption_region(uint32_t address, uint32_t start_at, uint32_t *found_index,
                                             bool *applies_to_whole_page);
 
-int arm_rmode_to_sf(int rmode);
+int arm_rmode_to_sf(enum arm_fpdecoderm rmode);
 
 #include "def-helper.h"
 
@@ -21,8 +26,8 @@ DEF_HELPER_2(sub_saturate, i32, i32, i32)
 DEF_HELPER_2(add_usaturate, i32, i32, i32)
 DEF_HELPER_2(sub_usaturate, i32, i32, i32)
 DEF_HELPER_1(double_saturate, i32, s32)
-DEF_HELPER_2(sdiv, s32, s32, s32)
-DEF_HELPER_2(udiv, i32, i32, i32)
+DEF_HELPER_3(sdiv, s32, env, s32, s32)
+DEF_HELPER_3(udiv, i32, env, i32, i32)
 DEF_HELPER_1(rbit, i32, i32)
 DEF_HELPER_1(abs, i32, i32)
 
@@ -74,14 +79,16 @@ DEF_HELPER_2(set_rmode, i32, i32, ptr)
 DEF_HELPER_3(v7m_msr, void, env, i32, i32)
 DEF_HELPER_2(v7m_mrs, i32, env, i32)
 
+DEF_HELPER_1(fp_lsp_no_context, void, env)
 DEF_HELPER_1(fp_lsp, void, env)
+
 DEF_HELPER_3(v8m_blxns, void, env, i32, i32)
 DEF_HELPER_1(v8m_sg, void, env)
 
 DEF_HELPER_2(v8m_bx_update_pc, void, env, i32)
 
-DEF_HELPER_3(v8m_vlstm, void, env, i32, i32)
-DEF_HELPER_3(v8m_vlldm, void, env, i32, i32)
+DEF_HELPER_2(v8m_vlstm, void, env, i32)
+DEF_HELPER_2(v8m_vlldm, void, env, i32)
 #endif
 
 DEF_HELPER_4(set_cp15_64bit, void, env, i32, i32, i32)
@@ -102,6 +109,7 @@ DEF_HELPER_2(vfp_set_fpscr, void, env, i32)
 #ifdef TARGET_PROTO_ARM_M
 DEF_HELPER_1(vfp_get_vpr_p0, i32, env)
 DEF_HELPER_2(vfp_set_vpr_p0, void, env, i32)
+DEF_HELPER_1(is_fpu_context_active, i32, env)
 #endif
 
 DEF_HELPER_3(vfp_adds, f32, f32, f32, ptr)
@@ -566,6 +574,13 @@ DEF_HELPER_4(mve_vhaddub, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vhadduh, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vhadduw, void, env, ptr, ptr, ptr)
 
+DEF_HELPER_4(mve_vrhaddsb, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vrhaddsh, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vrhaddsw, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vrhaddub, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vrhadduh, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vrhadduw, void, env, ptr, ptr, ptr)
+
 DEF_HELPER_4(mve_vhsubsb, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vhsubsh, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vhsubsw, void, env, ptr, ptr, ptr)
@@ -658,6 +673,14 @@ DEF_HELPER_3(mve_vfabsh, void, env, ptr, ptr)
 DEF_HELPER_3(mve_vfnegs, void, env, ptr, ptr)
 DEF_HELPER_3(mve_vfnegh, void, env, ptr, ptr)
 
+DEF_HELPER_3(mve_vqabsb, void, env, ptr, ptr)
+DEF_HELPER_3(mve_vqabsh, void, env, ptr, ptr)
+DEF_HELPER_3(mve_vqabsw, void, env, ptr, ptr)
+
+DEF_HELPER_3(mve_vqnegb, void, env, ptr, ptr)
+DEF_HELPER_3(mve_vqnegh, void, env, ptr, ptr)
+DEF_HELPER_3(mve_vqnegw, void, env, ptr, ptr)
+
 DEF_HELPER_3(mve_vmvn, void, env, ptr, ptr)
 
 DEF_HELPER_3(mve_vmaxab, void, env, ptr, ptr)
@@ -667,6 +690,12 @@ DEF_HELPER_3(mve_vmaxaw, void, env, ptr, ptr)
 DEF_HELPER_3(mve_vminab, void, env, ptr, ptr)
 DEF_HELPER_3(mve_vminah, void, env, ptr, ptr)
 DEF_HELPER_3(mve_vminaw, void, env, ptr, ptr)
+
+DEF_HELPER_4(mve_vcvt_s_rm_s, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vcvt_u_rm_s, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vrint_rm_s, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vrintx_rm_s, void, env, ptr, ptr, i32)
 
 DEF_HELPER_3(mve_vrev16b, void, env, ptr, ptr)
 DEF_HELPER_3(mve_vrev32b, void, env, ptr, ptr)
@@ -678,6 +707,11 @@ DEF_HELPER_3(mve_vrev64w, void, env, ptr, ptr)
 DEF_HELPER_4(mve_vaddb, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vaddh, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vaddw, void, env, ptr, ptr, ptr)
+
+DEF_HELPER_4(mve_vadc, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vadci, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vsbc, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vsbci, void, env, ptr, ptr, ptr)
 
 DEF_HELPER_4(mve_vcadd90b, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vcadd90h, void, env, ptr, ptr, ptr)
@@ -750,6 +784,13 @@ DEF_HELPER_4(mve_vcvt_uf, void, env, ptr, ptr, i32)
 DEF_HELPER_4(mve_vcvt_fs, void, env, ptr, ptr, i32)
 DEF_HELPER_4(mve_vcvt_fu, void, env, ptr, ptr, i32)
 
+DEF_HELPER_4(mve_vabavsb, i32, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vabavsh, i32, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vabavsw, i32, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vabavub, i32, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vabavuh, i32, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vabavuw, i32, env, ptr, ptr, i32)
+
 DEF_HELPER_3(mve_vmovnbb, void, env, ptr, ptr)
 DEF_HELPER_3(mve_vmovnbh, void, env, ptr, ptr)
 DEF_HELPER_3(mve_vmovntb, void, env, ptr, ptr)
@@ -821,6 +862,14 @@ DEF_HELPER_4(mve_vqsubs_scalarw, void, env, ptr, ptr, i32)
 DEF_HELPER_4(mve_vqsubu_scalarb, void, env, ptr, ptr, i32)
 DEF_HELPER_4(mve_vqsubu_scalarh, void, env, ptr, ptr, i32)
 DEF_HELPER_4(mve_vqsubu_scalarw, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vqdmulh_scalarb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqdmulh_scalarh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqdmulh_scalarw, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vqrdmulh_scalarb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrdmulh_scalarh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrdmulh_scalarw, void, env, ptr, ptr, i32)
 
 DEF_HELPER_4(mve_vqshlsb, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vqshlsh, void, env, ptr, ptr, ptr)
@@ -1029,8 +1078,20 @@ DEF_HELPER_4(mve_vabduw, void, env, ptr, ptr, ptr)
 
 DEF_HELPER_4(mve_vfabds, void, env, ptr, ptr, ptr)
 
+DEF_HELPER_3(mve_uqshl, i32, env, i32, i32)
+DEF_HELPER_3(mve_sqshl, i32, env, i32, i32)
+DEF_HELPER_3(mve_uqrshl, i32, env, i32, i32)
+DEF_HELPER_3(mve_sqrshr, i32, env, i32, i32)
+
+DEF_HELPER_3(mve_sshrl, i64, env, i64, i32)
+DEF_HELPER_3(mve_ushll, i64, env, i64, i32)
 DEF_HELPER_3(mve_sqshll, i64, env, i64, i32)
 DEF_HELPER_3(mve_uqshll, i64, env, i64, i32)
+
+DEF_HELPER_3(mve_sqrshrl, i64, env, i64, i32)
+DEF_HELPER_3(mve_uqrshll, i64, env, i64, i32)
+DEF_HELPER_3(mve_sqrshrl48, i64, env, i64, i32)
+DEF_HELPER_3(mve_uqrshll48, i64, env, i64, i32)
 
 DEF_HELPER_4(mve_vfmas, void, env, ptr, ptr, ptr);
 DEF_HELPER_4(mve_vfmss, void, env, ptr, ptr, ptr);
@@ -1084,6 +1145,118 @@ DEF_HELPER_4(mve_vrmulhsw, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vrmulhub, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vrmulhuh, void, env, ptr, ptr, ptr)
 DEF_HELPER_4(mve_vrmulhuw, void, env, ptr, ptr, ptr)
+
+DEF_HELPER_4(mve_vqdmullbh, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vqdmullbw, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vqdmullth, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vqdmulltw, void, env, ptr, ptr, ptr)
+
+DEF_HELPER_4(mve_vqdmullb_scalarh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqdmullb_scalarw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqdmullt_scalarh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqdmullt_scalarw, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vqdmulhb, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vqdmulhh, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vqdmulhw, void, env, ptr, ptr, ptr)
+
+DEF_HELPER_4(mve_vqrdmulhb, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vqrdmulhh, void, env, ptr, ptr, ptr)
+DEF_HELPER_4(mve_vqrdmulhw, void, env, ptr, ptr, ptr)
+
+DEF_HELPER_4(mve_vqdmlahb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqdmlahh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqdmlahw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrdmlahb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrdmlahh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrdmlahw, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vqdmlashb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqdmlashh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqdmlashw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrdmlashb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrdmlashh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrdmlashw, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vqrshrnb_sb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrshrnb_sh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrshrnt_sb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrshrnt_sh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrshrnb_ub, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrshrnb_uh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrshrnt_ub, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrshrnt_uh, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vqrshrunbb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrshrunbh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrshruntb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqrshrunth, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vstrb_sg_ub, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vstrb_sg_uh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vstrb_sg_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vstrh_sg_uh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vstrh_sg_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vstrw_sg_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vstrd_sg_ud, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vstrh_sg_os_uh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vstrh_sg_os_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vstrw_sg_os_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vstrd_sg_os_ud, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vstrw_sg_wb_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vstrd_sg_wb_ud, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vldrb_sg_sh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrb_sg_sw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrh_sg_sw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrb_sg_ub, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrb_sg_uh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrb_sg_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrh_sg_uh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrh_sg_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrw_sg_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrd_sg_ud, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vldrh_sg_os_sw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrh_sg_os_uh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrh_sg_os_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrw_sg_os_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrd_sg_os_ud, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vldrw_sg_wb_uw, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vldrd_sg_wb_ud, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vqshrnb_sb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqshrnb_sh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqshrnt_sb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqshrnt_sh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqshrnb_ub, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqshrnb_uh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqshrnt_ub, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqshrnt_uh, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vqshrunbb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqshruntb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqshrunbh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vqshrunth, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vbrsrb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vbrsrh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vbrsrw, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vshlc, i32, env, ptr, i32, i32)
+
+DEF_HELPER_4(mve_vshrnbb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vshrnbh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vshrntb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vshrnth, void, env, ptr, ptr, i32)
+
+DEF_HELPER_4(mve_vrshrnbb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vrshrnbh, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vrshrntb, void, env, ptr, ptr, i32)
+DEF_HELPER_4(mve_vrshrnth, void, env, ptr, ptr, i32)
 #endif
 
 #include "def-helper.h"

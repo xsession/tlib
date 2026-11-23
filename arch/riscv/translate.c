@@ -26,6 +26,7 @@
 #include "atomic-intrinsics.h"
 #include "tcg-op-atomic.h"
 #include "hash-table-store-test.h"
+#include "tcg-op.h"
 
 /* global register indices */
 static TCGv cpu_gpr[32], cpu_pc, cpu_opcode;
@@ -85,6 +86,7 @@ static inline void kill_unknown(DisasContext *dc, int excp);
 #else
 #define CASE_OP_32_64(X)    case X
 #define BITMANIP_SHAMT_MASK 0x1F
+#define BITMANIP_ZIP_GROUP  0x8F
 #endif
 
 //  RISC-V User ISA, Release 2.2, section 1.2 Instruction Length Encoding
@@ -109,7 +111,7 @@ static int decode_instruction_length(uint16_t opcode_first_word)
 
 static inline uint64_t format_opcode(uint64_t opcode, int instruction_length)
 {
-    return opcode & (((typeof(opcode))1 << (8 * instruction_length)) - 1);
+    return instruction_length == sizeof(opcode) ? opcode : opcode & ((1ULL << (8 * instruction_length)) - 1);
 }
 
 static void log_disabled_extension_and_kill_unknown(DisasContext *dc, enum riscv_feature ext, const char *message)
@@ -199,6 +201,9 @@ static int ensure_additional_extension(DisasContext *dc, enum riscv_additional_f
             break;
         case RISCV_FEATURE_ZCMT:
             encoding = "cmt";
+            break;
+        case RISCV_FEATURE_ZICOND:
+            encoding = "icond";
             break;
         default:
             tlib_printf(LOG_LEVEL_ERROR, "Unexpected additional extension encoding: %d", ext);
@@ -293,7 +298,6 @@ void gen_sync_pc(DisasContext *dc)
 
 static inline void generate_exception(DisasContext *dc, int excp)
 {
-    gen_sync_pc(dc);
     TCGv_i32 helper_tmp = tcg_const_i32(excp);
     gen_helper_raise_exception(cpu_env, helper_tmp);
     tcg_temp_free_i32(helper_tmp);
@@ -301,7 +305,6 @@ static inline void generate_exception(DisasContext *dc, int excp)
 
 static inline void generate_exception_mbadaddr(DisasContext *dc, int excp)
 {
-    gen_sync_pc(dc);
     TCGv_i32 helper_tmp = tcg_const_i32(excp);
     gen_helper_raise_exception_mbadaddr(cpu_env, helper_tmp, cpu_pc);
     tcg_temp_free_i32(helper_tmp);
@@ -310,8 +313,6 @@ static inline void generate_exception_mbadaddr(DisasContext *dc, int excp)
 /* unknown instruction */
 static inline void kill_unknown(DisasContext *dc, int excp)
 {
-    gen_sync_pc(dc);
-
     //  According to the RISC-V ISA manual,
     //  for Illegal Instruction, mtval
     //  should contain an opcode of the faulting instruction.
@@ -867,6 +868,7 @@ static void gen_fsgnj(DisasContext *dc, uint32_t rd, uint32_t rs1, uint32_t rs2,
 static void gen_arith(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs2)
 {
     TCGv source1, source2, cond1, cond2, zeroreg, resultopt1;
+    target_ulong mask;
     source1 = tcg_temp_local_new();
     source2 = tcg_temp_local_new();
     gen_get_gpr(source1, rs1);
@@ -1114,21 +1116,21 @@ static void gen_arith(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs2)
             tcg_gen_add_tl(source1, source1, source2);
             break;
         case OPC_RISC_ANDN:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             tcg_gen_not_tl(source2, source2);
             tcg_gen_and_tl(source1, source1, source2);
             break;
         case OPC_RISC_ORN:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             tcg_gen_not_tl(source2, source2);
             tcg_gen_or_tl(source1, source1, source2);
             break;
         case OPC_RISC_XNOR:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             tcg_gen_xor_tl(source1, source1, source2);
@@ -1174,15 +1176,90 @@ static void gen_arith(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs2)
             tcg_gen_umin_i64(source1, source1, source2);
 #endif
             break;
-        case OPC_RISC_ZEXT_H_32:
-        case OPC_RISC_ZEXT_H_64:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+        case OPC_RISC_CZERO_EQZ:
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZICOND)) {
                 return;
             }
-            tcg_gen_andi_tl(source1, source1, 0xFFFF);
+            zeroreg = tcg_const_tl(0);
+            /* rd = (rs2 == 0) ? 0 : rs1 */
+            tcg_gen_movcond_tl(TCG_COND_EQ, source1, source2, zeroreg, zeroreg, source1);
+            tcg_temp_free(zeroreg);
             break;
+        case OPC_RISC_CZERO_NEZ:
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZICOND)) {
+                return;
+            }
+            zeroreg = tcg_const_tl(0);
+            /* rd = (rs2 != 0) ? 0 : rs1 */
+            tcg_gen_movcond_tl(TCG_COND_NE, source1, source2, zeroreg, zeroreg, source1);
+            tcg_temp_free(zeroreg);
+            break;
+        case OPC_RISC_PACK:
+#if defined(TARGET_RISCV32)
+            //  On RV32 `pack rd, rs1, x0` is encoded the same way as `zext.h rd, rs1`
+            //  so a core with only Zbb can only use the zext.h variant,
+            //  while a core with Zbkb can use the full version
+            if(!riscv_has_additional_ext(cpu, RISCV_FEATURE_ZBKB)) {
+                if(rs2 == 0) {
+                    if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+                        return;
+                    }
+                } else {
+                    if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
+                        return;
+                    }
+                }
+            }
+#elif defined(TARGET_RISCV64)
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
+                return;
+            }
+#endif
+#if defined(TARGET_RISCV32)
+            mask = 0xFFFF;
+#elif defined(TARGET_RISCV64)
+            mask = 0xFFFFFFFF;
+#endif
+            tcg_gen_andi_tl(source1, source1, mask);
+            tcg_gen_andi_tl(source2, source2, mask);
+            tcg_gen_shli_tl(source2, source2, TARGET_LONG_BITS / 2);
+            tcg_gen_or_tl(source1, source1, source2);
+            break;
+        case OPC_RISC_PACKH:
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
+                return;
+            }
+            mask = 0xFF;
+            tcg_gen_andi_tl(source1, source1, mask);
+            tcg_gen_andi_tl(source2, source2, mask);
+            tcg_gen_shli_tl(source2, source2, 8);
+            tcg_gen_or_tl(source1, source1, source2);
+            break;
+#if defined(TARGET_RISCV64)
+        case OPC_RISC_PACKW:
+            //  On RV64 `packw rd, rs1, x0` is encoded the same way as `zext.h rd, rs1`
+            //  so a core with only Zbb can only use the zext.h variant,
+            //  while a core with Zbkb can use the full version
+            if(!riscv_has_additional_ext(cpu, RISCV_FEATURE_ZBKB)) {
+                if(rs2 == 0) {
+                    if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+                        return;
+                    }
+                } else {
+                    if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
+                        return;
+                    }
+                }
+            }
+            mask = 0xFFFF;
+            tcg_gen_andi_tl(source1, source1, mask);
+            tcg_gen_andi_tl(source2, source2, mask);
+            tcg_gen_shli_tl(source2, source2, 16);
+            tcg_gen_or_tl(source1, source1, source2);
+            break;
+#endif
         case OPC_RISC_ROL:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             cond1 = tcg_temp_new();
@@ -1191,7 +1268,7 @@ static void gen_arith(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs2)
             tcg_temp_free(cond1);
             break;
         case OPC_RISC_ROLW:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             cond1 = tcg_temp_new_i64();
@@ -1205,13 +1282,13 @@ static void gen_arith(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs2)
             break;
 
         case OPC_RISC_ROR:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             tcg_gen_rotr_tl(source1, source1, source2);
             break;
         case OPC_RISC_RORW:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             cond1 = tcg_temp_new_i64();
@@ -1346,10 +1423,19 @@ static void gen_synch(DisasContext *dc, uint32_t opc)
 
 static void gen_arith_bitmanip(DisasContext *dc, int rd, int rs1, target_long imm, TCGv source1)
 {
-    TCGv_i64 t0;
+    TCGv_i64 t0, t1;
+#if defined(TARGET_RISCV32)
+    TCGv result, temp;
+#endif
     uint32_t opc = 0;
     switch((dc->opcode >> 12) & 0x7) {
         case 0x1:
+#if defined(TARGET_RISCV32)
+            if(dc->opcode >> 20 == BITMANIP_ZIP_GROUP) {
+                opc = MASK_OP_ARITH_IMM_ZB_1_12(dc->opcode);
+                break;
+            }
+#endif
             switch((dc->opcode >> 26) & BITMANIP_SHAMT_MASK) {
                 case 0b011000:
                     opc = MASK_OP_ARITH_IMM_ZB_1_12(dc->opcode);
@@ -1367,6 +1453,12 @@ static void gen_arith_bitmanip(DisasContext *dc, int rd, int rs1, target_long im
                 opc = MASK_OP_ARITH_IMM_ZB_5_12_SHAMT_LAST_7(dc->opcode);
                 break;
             }
+#if defined(TARGET_RISCV32)
+            if(dc->opcode >> 20 == BITMANIP_ZIP_GROUP) {
+                opc = MASK_OP_ARITH_IMM_ZB_1_12(dc->opcode);
+                break;
+            }
+#endif
             switch((dc->opcode >> 26) & BITMANIP_SHAMT_MASK) {
                 case 0b001010:  //  orc.b
                 case 0b011010:  //  rev8
@@ -1392,13 +1484,13 @@ static void gen_arith_bitmanip(DisasContext *dc, int rd, int rs1, target_long im
             tcg_gen_ext32s_i64(source1, source1);
             break;
         case OPC_RISC_RORI:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             tcg_gen_rotri_tl(source1, source1, (imm & BITMANIP_SHAMT_MASK));
             break;
         case OPC_RISC_RORIW:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             t0 = tcg_temp_new_i64();
@@ -1416,18 +1508,53 @@ static void gen_arith_bitmanip(DisasContext *dc, int rd, int rs1, target_long im
             tcg_gen_shli_i64(source1, source1, (imm & BITMANIP_SHAMT_MASK));
             break;
         case OPC_RISC_REV8_32:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             tcg_gen_bswap32_i32(source1, source1);
             break;
         case OPC_RISC_REV8_64:
-            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB) && !ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
                 return;
             }
             tcg_gen_bswap64_i64(source1, source1);
             break;
 
+        case OPC_RISC_BREV8:
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
+                return;
+            }
+            t0 = tcg_temp_new_i64();
+            t1 = tcg_temp_new_i64();
+
+            /* Consider a 16bit value with bits indexed by a hex digit:
+             * FEDCBA9876543210
+             * After each step (and, shift, or) the indices change as follows:
+             * EFCDAB8976452301 first pairs of bits are swapped
+             * DCEF89AB45670123 then pairs of two bits are swapped
+             * 89ABCDEF01234567 last nibbles are swapped
+             */
+            tcg_gen_andi_i64(t0, source1, 0xAAAAAAAAAAAAAAAA);
+            tcg_gen_shri_i64(t0, t0, 1);
+            tcg_gen_andi_i64(t1, source1, 0x5555555555555555);
+            tcg_gen_shli_i64(t1, t1, 1);
+            tcg_gen_or_i64(source1, t0, t1);
+
+            tcg_gen_andi_i64(t0, source1, 0xCCCCCCCCCCCCCCCC);
+            tcg_gen_shri_i64(t0, t0, 2);
+            tcg_gen_andi_i64(t1, source1, 0x3333333333333333);
+            tcg_gen_shli_i64(t1, t1, 2);
+            tcg_gen_or_i64(source1, t0, t1);
+
+            tcg_gen_andi_i64(t0, source1, 0xF0F0F0F0F0F0F0F0);
+            tcg_gen_shri_i64(t0, t0, 4);
+            tcg_gen_andi_i64(t1, source1, 0x0F0F0F0F0F0F0F0F);
+            tcg_gen_shli_i64(t1, t1, 4);
+            tcg_gen_or_i64(source1, t0, t1);
+
+            tcg_temp_free_i64(t0);
+            tcg_temp_free_i64(t1);
+            break;
         case OPC_RISC_CTZ:
             if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBB)) {
                 return;
@@ -1469,7 +1596,7 @@ static void gen_arith_bitmanip(DisasContext *dc, int rd, int rs1, target_long im
             if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBS)) {
                 return;
             }
-            tcg_gen_andi_tl(source1, source1, ~(1UL << (imm & BITMANIP_SHAMT_MASK)));
+            tcg_gen_andi_tl(source1, source1, ~((target_ulong)1 << (imm & BITMANIP_SHAMT_MASK)));
             break;
         case OPC_RISC_BEXTI:
             if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBS)) {
@@ -1482,13 +1609,47 @@ static void gen_arith_bitmanip(DisasContext *dc, int rd, int rs1, target_long im
             if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBS)) {
                 return;
             }
-            tcg_gen_xori_tl(source1, source1, 1UL << (imm & BITMANIP_SHAMT_MASK));
+            tcg_gen_xori_tl(source1, source1, (target_ulong)1 << (imm & BITMANIP_SHAMT_MASK));
             break;
         case OPC_RISC_BSETI:
             if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBS)) {
                 return;
             }
-            tcg_gen_ori_tl(source1, source1, 1UL << (imm & BITMANIP_SHAMT_MASK));
+            tcg_gen_ori_tl(source1, source1, (target_ulong)1 << (imm & BITMANIP_SHAMT_MASK));
+            break;
+        case OPC_RISC_ZIP:
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
+                return;
+            }
+            result = tcg_temp_new();
+            temp = tcg_temp_new();
+            for(target_ulong i = 0; i < TARGET_LONG_BITS / 2; i++) {
+                tcg_gen_extract_i32(temp, source1, i, 1);
+                tcg_gen_deposit_i32(result, result, temp, 2 * i, 1);
+
+                tcg_gen_extract_i32(temp, source1, i + (TARGET_LONG_BITS / 2), 1);
+                tcg_gen_deposit_i32(result, result, temp, (2 * i) + 1, 1);
+            }
+            tcg_gen_mov_tl(source1, result);
+            tcg_temp_free(temp);
+            tcg_temp_free(result);
+            break;
+        case OPC_RISC_UNZIP:
+            if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBKB)) {
+                return;
+            }
+            result = tcg_temp_new();
+            temp = tcg_temp_new();
+            for(target_ulong i = 0; i < TARGET_LONG_BITS / 2; i++) {
+                tcg_gen_extract_i32(temp, source1, 2 * i, 1);
+                tcg_gen_deposit_i32(result, result, temp, i, 1);
+
+                tcg_gen_extract_i32(temp, source1, (2 * i) + 1, 1);
+                tcg_gen_deposit_i32(result, result, temp, i + (TARGET_LONG_BITS / 2), 1);
+            }
+            tcg_gen_mov_tl(source1, result);
+            tcg_temp_free(temp);
+            tcg_temp_free(result);
             break;
 #elif defined(TARGET_RISCV64)
         case OPC_RISC_CLZ:
@@ -1531,7 +1692,7 @@ static void gen_arith_bitmanip(DisasContext *dc, int rd, int rs1, target_long im
             if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBS)) {
                 return;
             }
-            tcg_gen_andi_tl(source1, source1, ~(1UL << (imm & BITMANIP_SHAMT_MASK)));
+            tcg_gen_andi_tl(source1, source1, ~((target_ulong)1 << (imm & BITMANIP_SHAMT_MASK)));
             break;
         case OPC_RISC_BEXTI:
             if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBS)) {
@@ -1544,13 +1705,13 @@ static void gen_arith_bitmanip(DisasContext *dc, int rd, int rs1, target_long im
             if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBS)) {
                 return;
             }
-            tcg_gen_xori_tl(source1, source1, 1UL << (imm & BITMANIP_SHAMT_MASK));
+            tcg_gen_xori_tl(source1, source1, (target_ulong)1 << (imm & BITMANIP_SHAMT_MASK));
             break;
         case OPC_RISC_BSETI:
             if(!ensure_additional_extension(dc, RISCV_FEATURE_ZBS)) {
                 return;
             }
-            tcg_gen_ori_tl(source1, source1, 1UL << (imm & BITMANIP_SHAMT_MASK));
+            tcg_gen_ori_tl(source1, source1, (target_ulong)1 << (imm & BITMANIP_SHAMT_MASK));
             break;
 #endif
         default:
@@ -1794,7 +1955,6 @@ static void gen_load(DisasContext *dc, uint32_t opc, int rd, int rs1, target_lon
         try_run_pre_stack_access_hook(t0, opc_to_width(opc), false);
     }
 
-    gen_sync_pc(dc);
     switch(opc) {
         case OPC_RISC_LB:
             tcg_gen_qemu_ld8s(t1, t0, dc->base.mem_idx);
@@ -1835,8 +1995,6 @@ static void gen_load(DisasContext *dc, uint32_t opc, int rd, int rs1, target_lon
 
 static void gen_store(DisasContext *dc, uint32_t opc, int rs1, int rs2, target_long imm)
 {
-    gen_sync_pc(dc);
-
     TCGv t0 = tcg_temp_local_new();
     TCGv dat = tcg_temp_local_new();
     gen_get_gpr(t0, rs1);
@@ -2338,7 +2496,7 @@ static void gen_v_store(DisasContext *dc, uint32_t opc, uint32_t rest, uint32_t 
 /*
  * Code generated by this function assumes that the store table entry lock for the associated address is held.
  */
-static void gen_sc(CPUState *env, TCGv result, TCGv value, TCGv guest_address, int mem_index, int size)
+static void gen_sc(CPUState *env, TCGv result, TCGv value, TCGv guest_address, TCGv reserved_result, int mem_index, int size)
 {
     tlib_assert(size == 32 || size == 64);
 
@@ -2350,13 +2508,9 @@ static void gen_sc(CPUState *env, TCGv result, TCGv value, TCGv guest_address, i
      *
      *                "can the SC pair with a previous LR?"
      *                ┌───────────────────────────────────┐
-     *        ┌───────┼ reserved_address == guest_address ┼──────────────┐
-     *        │  true └───────────────────────────────────┘ false        │
-     *        │                                                          │
-     *        │   ┌────────────────────────────────────────────────────┐ │
-     *        └───► reserved_result = store_table_check(guest_address) │ │
-     *            └──────────────────────┬─────────────────────────────┘ │
-     *                                   │                               │
+     *                | reserved_address == guest_address ┼──────────────┐
+     *                └──────────────────┬────────────────┘ false        │
+     *                                   │ true                          │
      *                         ┌─────────▼────────────┐                  │
      * "is reservation valid?" │ reserved_result == 1 ┼──────────────────┤
      *                         └─────────┬────────────┘ false            │
@@ -2384,13 +2538,8 @@ static void gen_sc(CPUState *env, TCGv result, TCGv value, TCGv guest_address, i
 
     gen_set_label(address_reserved);
 
-    //  Check if address is reserved.
-    TCGv reserved_result = tcg_temp_new();
-    gen_store_table_check(env, reserved_result, guest_address);
-
     //  If address is not reserved (i.e. reserved_result = 0), jump to fail block.
     tcg_gen_brcondi_tl(TCG_COND_EQ, reserved_result, 0, fail);
-    tcg_temp_free(reserved_result);
 
     /* Didn't branch to fail block, this means SC should perform the store... */
     if(size == 64) {
@@ -2398,6 +2547,7 @@ static void gen_sc(CPUState *env, TCGv result, TCGv value, TCGv guest_address, i
     } else {
         tcg_gen_qemu_st32_unsafe(value, guest_address, mem_index);
     }
+    gen_store_table_set(env, guest_address);
 
     //  Zero value in rd indicates SC success.
     tcg_gen_movi_tl(result, 0);
@@ -2555,6 +2705,12 @@ static void gen_atomic_fetch_and_op(DisasContext *dc, uint32_t opc, TCGv result,
     if(!ensure_extension(dc, RISCV_FEATURE_RVA)) {
         return;
     }
+    bool is_sc = (opc == OPC_RISC_SC_W) | (opc == OPC_RISC_SC_D);
+    TCGv reserved_result = tcg_temp_local_new();
+
+    if(is_sc) {
+        gen_store_table_check(env, reserved_result, source1);
+    }
 
     switch(opc) {
         case OPC_RISC_LR_W:
@@ -2562,7 +2718,7 @@ static void gen_atomic_fetch_and_op(DisasContext *dc, uint32_t opc, TCGv result,
             tcg_gen_qemu_ld32s(result, source1, dc->base.mem_idx);
             break;
         case OPC_RISC_SC_W:
-            gen_sc(env, result, source2, source1, dc->base.mem_idx, 32);
+            gen_sc(env, result, source2, source1, reserved_result, dc->base.mem_idx, 32);
             break;
         /*
          * AMO instructions:
@@ -2578,7 +2734,7 @@ static void gen_atomic_fetch_and_op(DisasContext *dc, uint32_t opc, TCGv result,
             tcg_gen_qemu_ld64(result, source1, dc->base.mem_idx);
             break;
         case OPC_RISC_SC_D:
-            gen_sc(env, result, source2, source1, dc->base.mem_idx, 64);
+            gen_sc(env, result, source2, source1, reserved_result, dc->base.mem_idx, 64);
             break;
         /*
          * AMO instructions:
@@ -2593,6 +2749,11 @@ static void gen_atomic_fetch_and_op(DisasContext *dc, uint32_t opc, TCGv result,
             gen_atomic_non_intrinsic(dc, opc, result, source1, source2);
             break;
     }
+
+    if(!is_sc) {
+        gen_store_table_set(env, source1);
+    }
+    tcg_temp_free(reserved_result);
 }
 
 /*
@@ -2755,6 +2916,18 @@ static void gen_atomic_compare_and_swap(DisasContext *dc, uint32_t opc, TCGv res
 
     switch(opc) {
         case OPC_RISC_AMOCAS_W:
+        case OPC_RISC_AMOCAS_D:
+#if defined(TARGET_RISCV64)
+        case OPC_RISC_AMOCAS_Q:
+#endif
+            break;
+        default:
+            kill_unknown(dc, RISCV_EXCP_ILLEGAL_INST);
+            return;
+    }
+
+    switch(opc) {
+        case OPC_RISC_AMOCAS_W:
             gen_amocas(result, source1, source2, dc->base.mem_idx, 32);
             break;
         case OPC_RISC_AMOCAS_D:  //  64-bit amocas.d is available on RV32
@@ -2775,9 +2948,49 @@ static void gen_atomic_compare_and_swap(DisasContext *dc, uint32_t opc, TCGv res
             gen_amocas_128(result, source1, source2, dc->base.mem_idx, newValueHighRegister, destinationHighRegister);
             break;
 #endif
-        default:
-            kill_unknown(dc, RISCV_EXCP_ILLEGAL_INST);
+    }
+
+    gen_store_table_set(env, source1);
+}
+
+static void gen_alignment_check(DisasContext *dc, TCGv address, target_ulong alignment, int exception)
+{
+    int aligned = gen_new_label();
+    TCGv misalignment = tcg_temp_new();
+
+    tcg_gen_andi_tl(misalignment, address, alignment);
+    tcg_gen_brcondi_tl(TCG_COND_EQ, misalignment, 0, aligned);
+    generate_exception_mbadaddr(dc, exception);
+    gen_set_label(aligned);
+
+    tcg_temp_free(misalignment);
+}
+
+static void gen_atomic_alignment_check(DisasContext *dc, uint32_t opc, TCGv address)
+{
+    target_ulong alignment_mask = 0;
+
+    switch(opc) {
+        case OPC_RISC_LR_W:
+            alignment_mask = 0x3;
+            gen_alignment_check(dc, address, alignment_mask, RISCV_EXCP_LOAD_ADDR_MIS);
             break;
+        case OPC_RISC_SC_W:
+            alignment_mask = 0x3;
+            gen_alignment_check(dc, address, alignment_mask, RISCV_EXCP_STORE_AMO_ADDR_MIS);
+            break;
+#if defined(TARGET_RISCV64)
+        case OPC_RISC_LR_D:
+            alignment_mask = 0x7;
+            gen_alignment_check(dc, address, alignment_mask, RISCV_EXCP_LOAD_ADDR_MIS);
+            break;
+        case OPC_RISC_SC_D:
+            alignment_mask = 0x7;
+            gen_alignment_check(dc, address, alignment_mask, RISCV_EXCP_STORE_AMO_ADDR_MIS);
+            break;
+#endif
+        default:
+            return;
     }
 }
 
@@ -2790,8 +3003,6 @@ static void gen_atomic(CPUState *env, DisasContext *dc, uint32_t opc, int rd, in
     /* TODO: handle aq, rl bits? - for now just get rid of them: */
     opc = MASK_OP_ATOMIC_NO_AQ_RL(opc);
 
-    gen_sync_pc(dc);
-
     TCGv source1, source2, result;
     source1 = tcg_temp_local_new();
     source2 = tcg_temp_local_new();
@@ -2800,6 +3011,8 @@ static void gen_atomic(CPUState *env, DisasContext *dc, uint32_t opc, int rd, in
     gen_get_gpr(source1, rs1);
     gen_get_gpr(source2, rs2);
     gen_get_gpr(result, rd);
+
+    gen_atomic_alignment_check(dc, opc, source1);
 
     if(rs1 == SP) {
         //  LR is the only pure read atomic instruciton
@@ -2828,16 +3041,17 @@ static void gen_atomic(CPUState *env, DisasContext *dc, uint32_t opc, int rd, in
     int funct5_bits = MASK_FUNCT5(opc);
     switch(funct5_bits) {
         case FUNCT5_AMOCAS:
+            //  gen_store_table_set() is called inside gen_atomic_compare_and_swap().
             gen_atomic_compare_and_swap(dc, opc, result, source1, source2, rs2 == 0 ? 0 : rs2 + 1, rd == 0 ? 0 : rd + 1);
             break;
         default:
+            //  gen_store_table_set() is called inside gen_atomic_fetch_and_op().
             gen_atomic_fetch_and_op(dc, opc, result, source1, source2);
             break;
     }
 
     gen_set_label(done);
 
-    gen_store_table_set(cpu, source1);
     gen_store_table_unlock(cpu, source1);
 
     gen_set_gpr(rd, result);
@@ -3060,8 +3274,6 @@ static void gen_fp_arith(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs
     if(!ensure_fp_extension(dc, 25)) {
         return;
     }
-
-    gen_sync_pc(dc);
 
     TCGv_i64 rm_reg = tcg_temp_local_new_i64();
     TCGv write_int_rd = tcg_temp_local_new();
@@ -3496,7 +3708,6 @@ static void gen_fp_arith(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs
 
 static void gen_system(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs2, int funct12)
 {
-    gen_sync_pc(dc);
     if(opc == OPC_RISC_ECALL) {
         //  This group uses both `I-type` and `R-type` instruction formats
         //  It's easier to start narrowing with the shorter function code
@@ -3546,8 +3757,7 @@ static void gen_system(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs2,
                 }
                 break;
             case 0x9: /* SFENCE.VMA */
-                /* TODO: handle ASID specific fences */
-                gen_helper_tlb_flush(cpu_env);
+                gen_helper_sfence_vma(cpu_env);
                 break;
             case 0x10: /* HRET */
                 kill_unknown(dc, RISCV_EXCP_ILLEGAL_INST);
@@ -3585,8 +3795,12 @@ static void gen_system(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs2,
 
         switch(opc) {
             case OPC_RISC_CSRRW:
-                gen_helper_csrrw(dest, cpu_env, source1, csr_store);
-                gen_set_gpr(rd, dest);
+                if(rd == 0) {
+                    gen_helper_csrrw_no_read(cpu_env, source1, csr_store);
+                } else {
+                    gen_helper_csrrw(dest, cpu_env, source1, csr_store);
+                    gen_set_gpr(rd, dest);
+                }
                 break;
             case OPC_RISC_CSRRS:
                 gen_helper_csrrs(dest, cpu_env, source1, csr_store, rs1_pass);
@@ -3597,8 +3811,12 @@ static void gen_system(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs2,
                 gen_set_gpr(rd, dest);
                 break;
             case OPC_RISC_CSRRWI:
-                gen_helper_csrrw(dest, cpu_env, imm_rs1, csr_store);
-                gen_set_gpr(rd, dest);
+                if(rd == 0) {
+                    gen_helper_csrrw_no_read(cpu_env, imm_rs1, csr_store);
+                } else {
+                    gen_helper_csrrw(dest, cpu_env, imm_rs1, csr_store);
+                    gen_set_gpr(rd, dest);
+                }
                 break;
             case OPC_RISC_CSRRSI:
                 gen_helper_csrrs(dest, cpu_env, imm_rs1, csr_store, rs1_pass);
@@ -3663,7 +3881,6 @@ static void gen_v_cfg(DisasContext *dc, uint32_t opc, int rd, int rs1, int rs2, 
         tcg_gen_movi_i32(rs1_is_uimm, 0);
     }
 
-    gen_sync_pc(dc);
     returned_vl = tcg_temp_new();
 
     switch(opc) {
@@ -6625,14 +6842,14 @@ static int disas_insn(CPUState *env, DisasContext *dc)
             }
 
             TCGv_i64 id = tcg_const_i64(ci->id);
-            TCGv_i64 opcode = tcg_const_i64(dc->opcode & ((1ULL << (8 * ci->length)) - 1));
+            TCGv_i64 opcode = tcg_const_i64(format_opcode(dc->opcode, ci->length));
             TCGv_i32 pc_modified = tcg_temp_new_i32();
 
             gen_sync_pc(dc);
             gen_helper_handle_custom_instruction(pc_modified, id, opcode);
 
             int exit_tb_label = gen_new_label();
-            tcg_gen_brcondi_i64(TCG_COND_EQ, pc_modified, 1, exit_tb_label);
+            tcg_gen_brcondi_i32(TCG_COND_EQ, pc_modified, 1, exit_tb_label);
 
             //  this is executed conditionally - only if `handle_custom_instruction` returns 0
             //  otherwise `cpu_pc` points to a proper value and should not be overwritten by `dc->base.pc`
@@ -6645,7 +6862,7 @@ static int disas_insn(CPUState *env, DisasContext *dc)
 
             tcg_temp_free_i64(id);
             tcg_temp_free_i64(opcode);
-            tcg_temp_free_i64(pc_modified);
+            tcg_temp_free_i32(pc_modified);
 
             return ci->length;
         }
@@ -6710,6 +6927,10 @@ void setup_disas_context(DisasContextBase *dc, CPUState *env)
 int gen_breakpoint(DisasContextBase *base, CPUBreakpoint *bp)
 {
     DisasContext *dc = (DisasContext *)base;
+
+    //  Explicit PC sync is needed here, since breakpoints are handled before `disas_insn()`,
+    //  which calls `gen_sync_pc()` on every instruction
+    gen_sync_pc(dc);
     generate_exception(dc, EXCP_DEBUG);
     /* Advance PC so that clearing the breakpoint will
        invalidate this TB.  */
@@ -6730,7 +6951,7 @@ int gen_intermediate_code(CPUState *env, DisasContextBase *base)
     return 1;
 }
 
-uint32_t gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
+void gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
 {
     DisasContext *dc = (DisasContext *)base;
     switch(dc->base.is_jmp) {
@@ -6745,7 +6966,6 @@ uint32_t gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
         case DISAS_BRANCH: /* ops using DISAS_BRANCH generate own exit seq */
             break;
     }
-    return 0;
 }
 
 void restore_state_to_opc(CPUState *env, TranslationBlock *tb, target_ulong *data)

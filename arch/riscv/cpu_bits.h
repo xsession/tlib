@@ -274,6 +274,7 @@
 #define CSR_MARCHID        0xf12
 #define CSR_MIMPID         0xf13
 #define CSR_MHARTID        0xf14
+#define CSR_VEER_MEIHAP    0xfc8
 #define CSR_VSTART         0x008
 #define CSR_VXSAT          0x009
 #define CSR_VXRM           0x00a
@@ -308,10 +309,12 @@
 #define MSTATUS_MXR  0x00080000
 #define MSTATUS_VM   0x1F000000 /* until: priv-1.9.1 */
 #define MSTATUS_TVM  0x00100000 /* since: priv-1.10 */
-#define MSTATUS_TW   0x20000000 /* since: priv-1.10 */
-#define MSTATUS_TSR  0x40000000 /* since: priv-1.10 */
+#define MSTATUS_TW   0x00200000 /* since: priv-1.10 */
+#define MSTATUS_TSR  0x00400000 /* since: priv-1.10 */
 
 #define MSTATUS_VS_INITIAL 0x00000600
+#define MSTATUS_VS_DIRTY   0x3
+#define MSTATUS_VS_OFF     0x0
 #define MSTATUS_FS_INITIAL 0x00002000
 #define MSTATUS_XS_INITIAL 0x00008000
 
@@ -378,10 +381,39 @@
 /* mintthresh bits */
 #define MINTTHRESH_TH 0x000000ff
 
+/* menvcfg fields required to be read-only zero because the related
+ * extensions are not implemented by tlib. */
+#define MENVCFG_STCE  (1ULL << 63) /* Sstc */
+#define MENVCFG_PBMTE (1ULL << 62) /* Svpbmt */
+#define MENVCFG_ADUE  (1ULL << 61) /* Svadu */
+#define MENVCFG_CDE   (1ULL << 60) /* Smcdeleg */
+#define MENVCFG_DTE   (1ULL << 59) /* Ssdbltrp */
+#define MENVCFG_PMM   (3ULL << 32) /* Smnpm */
+#define MENVCFG_CBZE  (1ULL << 7)  /* Zicboz */
+#define MENVCFG_CBCFE (1ULL << 6)  /* Zicbom */
+#define MENVCFG_CBIE  (3ULL << 4)  /* Zicbom */
+#define MENVCFG_SSE   (1ULL << 3)  /* Zicfiss */
+#define MENVCFG_LPE   (1ULL << 2)  /* Zicflip */
+#define MENVCFG_FIOM  (1ULL << 0)  /* Zicbom */
+
+#define MENVCFG_RO_ZERO_MASK                                                                                                \
+    (MENVCFG_STCE | MENVCFG_PBMTE | MENVCFG_ADUE | MENVCFG_CDE | MENVCFG_DTE | MENVCFG_PMM | MENVCFG_CBZE | MENVCFG_CBCFE | \
+     MENVCFG_CBIE | MENVCFG_SSE | MENVCFG_LPE | MENVCFG_FIOM)
+
 /* mseccfg bits */
 #define MSECCFG_MML  (1 << 0)
 #define MSECCFG_MMWP (1 << 1)
 #define MSECCFG_RLB  (1 << 2)
+
+/* vcsr bits */
+#define VXRM_MASK       0x3
+#define VXRM_VCSR_SHIFT 0x1
+
+#define VXSAT_MASK 0x1
+
+#define VCSR_VXSAT VXSAT_MASK /* starts at lsb */
+#define VCSR_VXRM  (VXRM_MASK << VXRM_VCSR_SHIFT)
+#define VCSR_MASK  (VCSR_VXSAT | VCSR_VXRM)
 
 /* sintthresh bits */
 #define SINTTHRESH_TH 0x000000ff
@@ -410,6 +442,10 @@
 #define SSTATUS_SD  SSTATUS64_SD
 #endif
 
+/* mcountinhibit bits */
+#define MCOUNTINHIBIT_CY 0x00000001
+#define MCOUNTINHIBIT_IR 0x00000004
+
 /* irqs */
 #define IRQ_US (1 << IRQ_U_SOFT)
 #define IRQ_SS (1 << IRQ_S_SOFT)
@@ -423,6 +459,8 @@
 #define IRQ_SE (1 << IRQ_S_EXT)
 #define IRQ_HE (1 << IRQ_H_EXT)
 #define IRQ_ME (1 << IRQ_M_EXT)
+
+#define IRQ_VEER_PIC_MEI IRQ_M_EXT
 
 #define PRV_U 0
 #define PRV_S 1

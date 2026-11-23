@@ -119,13 +119,15 @@ enum PMSAv8_FAULT_TYPE {
 #define FLOAT_TO_INT_FUNC(from_type, to_type)                                                               \
     static inline to_type from_type##_to_##to_type##_scalbn(from_type a, int rmode, int scale STATUS_PARAM) \
     {                                                                                                       \
-        return from_type##_to_##to_type(a STATUS_VAR);                                                      \
+        from_type scaled = from_type##_scalbn(a, scale STATUS_VAR);                                         \
+        return from_type##_to_##to_type(scaled STATUS_VAR);                                                 \
     }
 
 #define INT_TO_FLOAT_FUNC(from_type, to_type)                                                    \
     static inline to_type from_type##_to_##to_type##_scalbn(from_type a, int scale STATUS_PARAM) \
     {                                                                                            \
-        return from_type##_to_##to_type(a STATUS_VAR);                                           \
+        to_type conv = from_type##_to_##to_type(a STATUS_VAR);                                   \
+        return to_type##_scalbn(conv, scale STATUS_VAR);                                         \
     }
 
 FLOAT_TO_INT_FUNC(float64, int64)
@@ -171,6 +173,8 @@ int get_phys_addr(CPUState *env, target_ulong address, int access_type, int mmu_
 int get_phys_addr_v8(CPUState *env, target_ulong address, int access_type, int mmu_idx, uintptr_t return_address,
                      bool suppress_faults, target_ulong *phys_ptr, int *prot, target_ulong *page_size,
                      bool at_instruction_or_cache_maintenance);
+int get_phys_addr_v7(CPUState *env, uint32_t address, int access_type, int mmu_idx, target_ulong *phys_ptr, int *prot,
+                     target_ulong *page_size, int no_page_fault);
 uint32_t pmsav8_number_of_el1_regions(CPUState *env);
 uint32_t pmsav8_number_of_el2_regions(CPUState *env);
 int process_interrupt_v8a(int interrupt_request, CPUState *env);

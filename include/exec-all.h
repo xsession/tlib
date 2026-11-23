@@ -51,7 +51,7 @@ typedef struct TranslationBlock TranslationBlock;
 void do_interrupt(CPUState *env);
 int gen_breakpoint(DisasContextBase *base, CPUBreakpoint *bp);
 int gen_intermediate_code(CPUState *env, DisasContextBase *base);
-uint32_t gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base);
+void gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base);
 void gen_sync_pc(DisasContext *dc);
 void restore_state_to_opc(CPUState *env, struct TranslationBlock *tb, target_ulong *data);
 void setup_disas_context(DisasContextBase *dc, CPUState *env);
@@ -86,10 +86,18 @@ void tlb_flush_page_masked(CPUState *env, target_ulong addr, uint32_t mmu_indexe
 int tlb_fill(CPUState *env, target_ulong addr, int is_write, int mmu_idx, void *retaddr, int no_page_fault, int access_width);
 void tlb_set_page(CPUState *env, target_ulong vaddr, target_phys_addr_t paddr, int prot, int mmu_idx, target_ulong size);
 void interrupt_current_translation_block(CPUState *env, int exception_type);
+void interrupt_current_translation_block_from_current_instruction(CPUState *env, int exception_type);
 int get_external_mmu_phys_addr(CPUState *env, uint64_t address, int access_type, target_phys_addr_t *phys_ptr, int *prot,
                                int no_page_fault, void *retaddr);
 /* Raises and external data/instruction fetch abort in an architecture specific way */
 void TLIB_NORETURN arch_raise_external_abort(CPUState *env, target_ulong address, int access_type, void *retaddr);
+/* Handles an instruction fetch from memory that isn't executable (neither RAM nor ROM, or disabled
+ * or locked). `reason` describes which of those cases applies. Always call this rather than
+ * `arch_raise_code_fetch_abort_impl`, see the comment on the `arch_raise_code_fetch_abort` definition in exec.c. */
+void TLIB_NORETURN arch_raise_code_fetch_abort(CPUState *env, target_ulong addr, const char *reason);
+/* Architecture specific handler for the `arch_raise_code_fetch_abort`, overridable by an architecture that can report the
+ * failed fetch to the guest. The default implementation aborts the emulation. */
+void TLIB_NORETURN arch_raise_code_fetch_abort_impl(CPUState *env, target_ulong addr, const char *reason);
 
 #define CODE_GEN_ALIGN 16 /* must be >= of the size of a icache line */
 
@@ -315,7 +323,6 @@ static inline tb_page_addr_t get_page_addr_code(CPUState *env1, target_ulong add
 {
     int mmu_idx, page_index;
     ram_addr_t pd;
-    void *p;
     target_ulong page_addr = addr & TARGET_PAGE_MASK;
 
     page_index = (addr >> TARGET_PAGE_BITS) & (CPU_TLB_SIZE - 1);
@@ -341,18 +348,17 @@ static inline tb_page_addr_t get_page_addr_code(CPUState *env1, target_ulong add
         if(tlib_is_memory_disabled(page_addr, TARGET_PAGE_SIZE)) {
             reason = "from disabled or locked memory";
         }
-        cpu_abort(env1, "Trying to execute code %s at 0x" TARGET_FMT_lx "\n", reason, addr);
+        if(map_when_needed) {
+            arch_raise_code_fetch_abort(env1, addr, reason);
+        } else {
+            return -1;
+        }
     }
 
-    if(unlikely(pd & IO_MEM_EXECUTABLE_IO)) {
-        /* In this case we don't return page address nor a ram pointer, for MMIO we return only
-         * address aligned to page size.
-         */
-        return page_addr + (env1->iotlb[mmu_idx][page_index] & ~IO_MEM_EXECUTABLE_IO);
-    }
-
-    p = (void *)((uintptr_t)page_addr + env1->tlb_table[mmu_idx][page_index].addend);
-    return ram_addr_from_host(p);
+    /* The iotlb entry contains the physical/RAM page offset both for MMIO and normal RAM,
+     * as well as executable IO pages. Renode host memory blocks are discovered lazily, so
+     * reverse host-pointer lookups cannot be relied on here. */
+    return (page_addr + env1->iotlb[mmu_idx][page_index]) & TARGET_PAGE_MASK;
 }
 
 static inline int find_last_mmu_window_possibly_covering(uint64_t address)
@@ -395,3 +401,5 @@ void generate_stack_announcement(TCGv pc, int type, bool clear_lsb);
 void tlib_announce_stack_change(target_ulong pc, int state);
 void tlib_announce_context_change(target_ulong context_id);
 void tlib_announce_stack_pointer_change(target_ulong address, target_ulong old_stack_pointer, target_ulong stack_pointer);
+
+__attribute__((weak)) uint32_t get_disas_flags(CPUState *env);

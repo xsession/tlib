@@ -20,101 +20,83 @@
 #include <stdatomic.h>
 
 #include "cpu.h"
+#include "infrastructure.h"
 #include "tcg.h"
 #include "atomic.h"
 #include "tlib-alloc.h"
 
+static bool virt_to_phys_mmu(target_ulong virtual, uint32_t access_type, bool nofault, uint16_t mmu_idx, target_ulong *physical)
+{
+    target_ulong masked_virtual = virtual & TARGET_PAGE_MASK;
+    target_ulong page_index = (virtual >> TARGET_PAGE_BITS) & (CPU_TLB_SIZE - 1);
+
+    CPUTLBEntry *entry = &env->tlb_table[mmu_idx][page_index];
+    target_ulong *addr = &entry->addrs[access_type];
+
+    if(*addr != -1 && (*addr & TLB_ONE_SHOT)) {
+        //  TLB_ONE_SHOT pages should not be reused
+        //  as there might be protected memory regions in them.
+        //  A protected memory region does not have to fill the whole page;
+        //  there might also be many memory regions defined for a single page.
+        //  That's why we flush the page and force
+        //  calling tlb_fill to check memory region
+        //  restrictions on each access.
+        //  This code can only be called when the CPU is not running, so we can say we're from generated code
+        tlb_flush_page(env, *addr, true);
+    }
+
+    if((*addr & TARGET_PAGE_MASK) != masked_virtual) {
+        //  Refresh page table from hardware tables
+        if(tlb_fill(env, virtual, access_type, mmu_idx, NULL /* retaddr */, nofault, 1) != TRANSLATE_SUCCESS) {
+            return false;
+        }
+        if(unlikely((*addr & TARGET_PAGE_MASK) != masked_virtual)) {
+            return false;
+        }
+    }
+
+    /* The iotlb entry contains the physical/RAM page offset both for MMIO and normal RAM.
+     * We use it for normal RAM too because Renode host memory blocks are discovered lazily,
+     * making reverse host-pointer lookups unreliable. */
+    *physical = virtual + (env->iotlb[mmu_idx][page_index] & TARGET_PAGE_MASK);
+    return true;
+}
+
+/*
+ * Translates a virtual address to a physical one, according to CPU memory mappings.
+ * The CPU must not be running when this function is called.
+ */
 target_ulong virt_to_phys(target_ulong virtual, uint32_t access_type, uint32_t nofault)
 {
+    target_ulong physical;
+    uint16_t mmu_idx = cpu_mmu_index(env);
+
+    nofault = !!nofault;
     /* Access types :
      *      0 : read
      *      1 : write
      *      2 : instr fetch */
-    void *p;
-    int8_t found_idx = -1;
-    uint16_t mmu_idx = cpu_mmu_index(env);
-
-    target_ulong masked_virtual;
-    target_ulong page_index;
-    target_ulong physical;
-
-    nofault = !!nofault;
-
-    masked_virtual = virtual & TARGET_PAGE_MASK;
-    page_index = (virtual >> TARGET_PAGE_BITS) & (CPU_TLB_SIZE - 1);
-
-    if((env->tlb_table[mmu_idx][page_index].addr_write & TARGET_PAGE_MASK) == masked_virtual) {
-        physical = env->tlb_table[mmu_idx][page_index].addr_write;
-        found_idx = mmu_idx;
-    } else if((env->tlb_table[mmu_idx][page_index].addr_read & TARGET_PAGE_MASK) == masked_virtual) {
-        physical = env->tlb_table[mmu_idx][page_index].addr_read;
-        found_idx = mmu_idx;
-    } else if((env->tlb_table[mmu_idx][page_index].addr_code & TARGET_PAGE_MASK) == masked_virtual) {
-        physical = env->tlb_table[mmu_idx][page_index].addr_code;
-        found_idx = mmu_idx;
-    } else {
-        //  Not mapped in current env mmu mode, check other modes
-        for(int idx = 0; idx < NB_MMU_MODES; idx++) {
-            if(idx == mmu_idx) {
-                //  Already checked
-                continue;
-            }
-            if((env->tlb_table[idx][page_index].addr_write & TARGET_PAGE_MASK) == masked_virtual) {
-                physical = env->tlb_table[idx][page_index].addr_write;
-                found_idx = idx;
-                break;
-            } else if((env->tlb_table[idx][page_index].addr_read & TARGET_PAGE_MASK) == masked_virtual) {
-                physical = env->tlb_table[idx][page_index].addr_read;
-                found_idx = idx;
-                break;
-            } else if((env->tlb_table[idx][page_index].addr_code & TARGET_PAGE_MASK) == masked_virtual) {
-                physical = env->tlb_table[idx][page_index].addr_code;
-                found_idx = idx;
-                break;
-            }
+    if(access_type > 2) {
+        return -1;
+    }
+    if(virt_to_phys_mmu(virtual, access_type, nofault, mmu_idx, &physical)) {
+        return physical;
+    }
+    //  Not mapped in current env mmu mode, check other modes
+    for(uint16_t idx = 0; idx < NB_MMU_MODES; idx++) {
+        if(idx == mmu_idx) {
+            //  Already checked
+            continue;
+        }
+        if(virt_to_phys_mmu(virtual, access_type, nofault, idx, &physical)) {
+            tlib_printf(LOG_LEVEL_WARNING,
+                        "Using incorrect MMU mode for translation of address 0x" TARGET_FMT_lx
+                        ", current MMU mode is %d, mapping is for MMU mode %d",
+                        virtual, mmu_idx, idx);
+            return physical;
         }
     }
-
-    if(found_idx == -1) {
-        //  Not mapped in any mode - referesh page table from h/w tables
-        if(tlb_fill(env, virtual & TARGET_PAGE_MASK, access_type, mmu_idx, NULL /* retaddr */, nofault, 1) != TRANSLATE_SUCCESS) {
-            return -1;
-        }
-        found_idx = mmu_idx;
-        target_ulong mapped_address;
-        switch(access_type) {
-            case 0:  //  DATA_LOAD
-                mapped_address = env->tlb_table[mmu_idx][page_index].addr_read;
-                break;
-            case 1:  //  DATA_STORE
-                mapped_address = env->tlb_table[mmu_idx][page_index].addr_write;
-                break;
-            case 2:  //  INST_FETCH
-                mapped_address = env->tlb_table[mmu_idx][page_index].addr_code;
-                break;
-            default:
-                mapped_address = ~masked_virtual;  //  Mapping should fail
-        }
-
-        if(likely((mapped_address & TARGET_PAGE_MASK) == masked_virtual)) {
-            physical = mapped_address;
-        } else {
-            return -1;
-        }
-    }
-
-    if(physical & TLB_MMIO) {
-        //  The virtual address is mapping IO mem, not ram - use the IO page table
-        physical = (target_ulong)env->iotlb[found_idx][page_index];
-        physical = (physical + virtual) & TARGET_PAGE_MASK;
-    } else {
-        p = (void *)(uintptr_t)masked_virtual + env->tlb_table[found_idx][page_index].addend;
-        physical = tlib_host_ptr_to_guest_offset(p);
-        if(physical == -1) {
-            return -1;
-        }
-    }
-    return (physical & TARGET_PAGE_MASK) | (virtual & ~TARGET_PAGE_MASK);
+    return -1;
 }
 
 int tb_invalidated_flag;
@@ -127,6 +109,7 @@ void TLIB_NORETURN cpu_loop_exit_without_hook(CPUState *env)
 
 void TLIB_NORETURN cpu_loop_exit(CPUState *env)
 {
+    tlib_assert(env->current_tb != NULL);
     if(env->block_finished_hook_present) {
         TranslationBlock *tb = env->current_tb;
         target_ulong pc = CPU_PC(env);
@@ -275,38 +258,6 @@ CPUDebugExcpHandler *cpu_set_debug_excp_handler(CPUDebugExcpHandler *handler)
     return old_handler;
 }
 
-/*
- * It is possible that an atomic operation takes a lock, performs a ld/st
- * and then fails to unlock it, due to the instruction getting interrupted by
- * a softmmu fault while doing the ld/st. This eventually triggers a longjump
- * back to cpu_exec, but notably _the translation block does not get to finish executing_.
- * I.e., the lock is never released when this happens. Therefore, this function checks
- * for any dangling locks that should've been unlocked, and does so.
- */
-static void unlock_dangling_locks(CPUState *env)
-{
-    //  For the "old" atomics.
-    if(env->atomic_memory_state != NULL && env->atomic_memory_state->locking_cpu_id == env->atomic_id) {
-        clear_global_memory_lock(env);
-    }
-
-    //  For the "new" atomics.
-    if(unlikely(env->locked_address != 0)) {
-        store_table_entry_t *entry = (store_table_entry_t *)address_hash(env, env->locked_address);
-        uint32_t coreId = get_core_id(env);
-        env->locked_address = 0;
-        //  Unlock, _if it was locked by this core_, otherwise leave untouched.
-        //  No point in retrying this, so just do it as a one-off.
-        atomic_compare_exchange_strong((_Atomic uint32_t *)&entry->lock, &coreId, HST_UNLOCKED);
-    }
-    if(unlikely(env->locked_address_high != 0)) {
-        store_table_entry_t *entry_high = (store_table_entry_t *)address_hash(env, env->locked_address_high);
-        uint32_t coreId = get_core_id(env);
-        env->locked_address_high = 0;
-        atomic_compare_exchange_strong((_Atomic uint32_t *)&entry_high->lock, &coreId, HST_UNLOCKED);
-    }
-}
-
 //  `was_not_working` is in `env` so it will reset when CPU is reset
 //  and so it behaves properly after deserialization
 inline static void on_cpu_no_work(CPUState *const env)
@@ -345,6 +296,15 @@ int cpu_exec(CPUState *env)
     uint8_t *tc_ptr;
     uintptr_t next_tb;
 
+#ifdef TARGET_PROTO_ARM_M
+    if(env->v7m.locked_up &&
+       (!(env->interrupt_request & CPU_INTERRUPT_HARD) || tlib_nvic_find_pending_irq() != ARMV7M_EXCP_NMI)) {
+        /* Armv8-M ARM rules RMBTM and RHTVD: fetch, execution, and ITSTATE
+         * advancement stop while the PE is in Lockup. */
+        return EXCP_LOCKUP;
+    }
+#endif
+
     if(!cpu_has_work(env)) {
         if(unlikely(env->cpu_wfi_state_change_hook_present)) {
             on_cpu_no_work(env);
@@ -374,6 +334,10 @@ int cpu_exec(CPUState *env)
                 } else {
                     do_interrupt(env);
                     if(env->exception_index != -1) {
+                        if(env->exception_index == EXCP_LOCKUP) {
+                            ret = EXCP_LOCKUP;
+                            break;
+                        }
                         if(env->exception_index == EXCP_WFI) {
                             env->exception_index = -1;
                             ret = 0;
@@ -413,15 +377,22 @@ int cpu_exec(CPUState *env)
                 }
 
 #ifdef TARGET_PROTO_ARM_M
-                if(env->regs[15] >= ARM_M_EXC_RETURN_MIN) {
-                    do_v7m_exception_exit(env);
-                    next_tb = 0;
-                    if(automatic_sleep_after_interrupt(env)) {
-                        env->exit_request = true;
+                if(unlikely(env->v7m.can_do_exception_return)) {
+                    env->v7m.can_do_exception_return = 0;
+                    if(in_handler_mode(env) && env->regs[15] >= ARM_M_EXC_RETURN_MIN) {
+                        do_v7m_exception_exit(env);
+                        next_tb = 0;
+                        if(automatic_sleep_after_interrupt(env)) {
+                            env->exit_request = true;
+                        }
+                        /* Re-run interrupt arbitration after restoring the
+                         * preempted execution state. */
+                        continue;
+                    } else if(env->v7m.has_trustzone && env->regs[15] >= ARM_M_FNC_RETURN_MIN) {
+                        do_v7m_secure_return(env);
+                        next_tb = 0;
+                        continue;
                     }
-                } else if(env->regs[15] >= ARM_M_FNC_RETURN_MIN) {
-                    do_v7m_secure_return(env);
-                    next_tb = 0;
                 }
 #endif
                 if(unlikely(env->mmu_fault)) {
@@ -445,6 +416,14 @@ int cpu_exec(CPUState *env)
                 }
 
                 tb = tb_find_fast(env);
+                if(unlikely(env->exception_index != -1)) {
+                    /* A bus error while reading instructions can raise a
+                     * synchronous exception during translation. Do not execute
+                     * or cache the block generated from the bus read's
+                     * placeholder return value. */
+                    tb_phys_invalidate(tb, -1);
+                    cpu_loop_exit_without_hook(env);
+                }
                 /* Note: we do it here to avoid a gcc bug on Mac OS X when
                    doing it in tb_find_slow */
                 if(tb_invalidated_flag) {

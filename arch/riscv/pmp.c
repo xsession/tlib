@@ -62,7 +62,7 @@ static inline int pmp_is_locked(CPUState *env, uint32_t pmp_index)
     }
 
     /* Top PMP has no 'next' to check */
-    if((pmp_index + 1u) >= MAX_RISCV_PMPS) {
+    if((pmp_index + 1u) >= env->pmp_entry_count) {
         return 0;
     }
 
@@ -89,6 +89,7 @@ static inline bool pmp_validate_configuration(CPUState *env, uint32_t pmp_index,
     bool exec = (*val & PMP_EXEC) == PMP_EXEC;
     bool locked = (*val & PMP_LOCK) == PMP_LOCK;
     bool shared = (!read && write);
+    bool is_locked_shared_data_region = locked && read && write && exec;
 
     //  If mseccfg.MML is not set, the combination of pmpcfg.RW=01 remains reserved for future standard use.
     if(!mml && env->privilege_architecture >= RISCV_PRIV1_11 && shared) {
@@ -98,7 +99,7 @@ static inline bool pmp_validate_configuration(CPUState *env, uint32_t pmp_index,
     /* Adding a rule with executable privileges that either is M-mode-only or a locked Shared-Region
      * is not possible and such pmpcfg writes are ignored, leaving pmpcfg unchanged.
      * This restriction can be lifted by setting mseccfg.RLB */
-    if(!rlb && (mml && locked && (exec || shared))) {
+    if(!rlb && (mml && locked && (exec || shared)) && !is_locked_shared_data_region) {
         return false;
     }
     return true;
@@ -117,11 +118,8 @@ static inline uint32_t pmp_get_num_rules(CPUState *env)
  */
 static inline uint8_t pmp_read_cfg(CPUState *env, uint32_t pmp_index)
 {
-    if(pmp_index < MAX_RISCV_PMPS) {
-        return env->pmp_state.pmp[pmp_index].cfg_reg;
-    }
-
-    return 0;
+    tlib_assert(pmp_index < env->pmp_entry_count);
+    return env->pmp_state.pmp[pmp_index].cfg_reg;
 }
 
 /*
@@ -130,11 +128,7 @@ static inline uint8_t pmp_read_cfg(CPUState *env, uint32_t pmp_index)
  */
 static void pmp_write_cfg(CPUState *env, uint32_t pmp_index, uint8_t val)
 {
-    if(pmp_index >= MAX_RISCV_PMPS) {
-        PMP_DEBUG("Ignoring pmpcfg write - out of bounds");
-        return;
-    }
-
+    tlib_assert(pmp_index < env->pmp_entry_count);
     if(pmp_is_locked(env, pmp_index) && !(env->mseccfg & MSECCFG_RLB)) {
         PMP_DEBUG("Ignoring pmpcfg write - locked");
         return;
@@ -151,29 +145,40 @@ static void pmp_write_cfg(CPUState *env, uint32_t pmp_index, uint8_t val)
 
 static void pmp_decode_napot(target_ulong addr, int napot_grain, target_ulong *start_addr, target_ulong *end_addr)
 {
-    /*
-       aaaa...aaa0   8-byte NAPOT range
-       aaaa...aa01   16-byte NAPOT range
-       aaaa...a011   32-byte NAPOT range
+    /* bits          meaning                       napot_grain
+       aaaa...aaa0   8-byte NAPOT range            0
+       aaaa...aa01   16-byte NAPOT range           1
+       aaaa...a011   32-byte NAPOT range           2
        ...
-       aa01...1111   2^XLEN-byte NAPOT range
-       a011...1111   2^(XLEN+1)-byte NAPOT range
-       0111...1111   2^(XLEN+2)-byte NAPOT range
-       1111...1111   Reserved
+       aaa0...1111   2^(XLEN-1)-byte NAPOT range   XLEN - 4
+       aa01...1111   2^XLEN-byte NAPOT range       XLEN - 3
+       a011...1111   2^(XLEN+1)-byte NAPOT range   XLEN - 2
+       0111...1111   2^(XLEN+2)-byte NAPOT range   XLEN - 1
+       1111...1111   2^(XLEN+3)-byte NAPOT range   XLEN
      */
-    if(addr == -1) {
-        *start_addr = 0u;
+    //  Avoid shifting UB, this will always cover the entire address space anyway
+    if(unlikely(napot_grain == TARGET_LONG_BITS)) {
+        PMP_DEBUG("Allowing ulong-sized napot");
+        *start_addr = 0;
         *end_addr = -1;
         return;
-    } else {
-        //  NAPOT range equals 2^(NAPOT_GRAIN + 2)
-        //  Calculating base and range using 64 bit wide variables, as using
-        //  `target_ulong` caused overflows on RV32 when `napot_grain = 32`
-        uint64_t range = ((uint64_t)2 << (napot_grain + 2)) - 1;
-        uint64_t base = (addr & ((uint64_t)-1 << (napot_grain + 1))) << 2;
-        *start_addr = (target_ulong)base;
-        *end_addr = (target_ulong)(base + range);
     }
+    target_ulong base = addr & ((target_ulong)-2 << napot_grain);
+    //  We don't implement memory beyond XLEN-bit (viz. 34-bit memory), so if the top two
+    //  address bits are set, this entry is referring to memory that doesn't exist
+    if(unlikely((base & ((target_ulong)3 << (TARGET_LONG_BITS - 2))) != 0)) {
+        PMP_DEBUG("Ignoring address %d (grain %d) for beyond XLEN-bit", addr, napot_grain);
+        //  Nothing will match this range
+        *start_addr = 1;
+        *end_addr = 0;
+        return;
+    }
+    base <<= 2;
+    //  Grains `XLEN - 3` and above will underflow here, which means this covers
+    //  the entire address space
+    target_ulong range = ((target_ulong)8 << napot_grain) - 1;
+    *start_addr = (target_ulong)base;
+    *end_addr = (target_ulong)(base + range);
 }
 
 /* Convert cfg/addr reg values here into simple 'sa' --> start address and 'ea'
@@ -216,7 +221,7 @@ static void pmp_update_rule(CPUState *env, uint32_t pmp_index)
 
         case PMP_AMATCH_NAPOT:
             /*  Since priv-1.11 PMP grain must be the same across all PMP regions */
-            napot = ctz64(~this_addr);
+            napot = ctz_tl(~this_addr);
             if(env->privilege_architecture >= RISCV_PRIV1_11) {
                 if(cpu->pmp_napot_grain > napot) {
                     tlib_log(LOG_LEVEL_ERROR, "Tried to set NAPOT region size smaller than the platform defined grain. This "
@@ -233,10 +238,10 @@ static void pmp_update_rule(CPUState *env, uint32_t pmp_index)
             break;
     }
 
-    env->pmp_state.addr[pmp_index].sa = sa & cpu->pmp_addr_mask;
-    env->pmp_state.addr[pmp_index].ea = ea & cpu->pmp_addr_mask;
+    env->pmp_state.addr[pmp_index].sa = sa & ((cpu->pmp_addr_mask << 2) | 0x3);
+    env->pmp_state.addr[pmp_index].ea = ea & ((cpu->pmp_addr_mask << 2) | 0x3);
 
-    for(i = 0; i < MAX_RISCV_PMPS; i++) {
+    for(i = 0; i < env->pmp_entry_count; i++) {
         const uint8_t a_field = pmp_get_a_field(env->pmp_state.pmp[i].cfg_reg);
         if(PMP_AMATCH_OFF != a_field) {
             env->pmp_state.num_rules++;
@@ -249,7 +254,7 @@ static void pmp_update_rule(CPUState *env, uint32_t pmp_index)
 static int pmp_is_in_range(CPUState *env, int pmp_index, target_ulong addr)
 {
     int result = 0;
-    addr &= cpu->pmp_addr_mask;
+    addr &= ((cpu->pmp_addr_mask << 2) | 0x3);
 
     if((addr >= env->pmp_state.addr[pmp_index].sa) && (addr <= env->pmp_state.addr[pmp_index].ea)) {
         result = 1;
@@ -269,14 +274,14 @@ int pmp_find_overlapping(CPUState *env, target_ulong addr, target_ulong size, in
     int i;
     target_ulong pmp_sa;
     target_ulong pmp_ea;
-    addr &= cpu->pmp_addr_mask;
+    addr &= ((cpu->pmp_addr_mask << 2) | 0x3);
     uint8_t a_field;
 
     if(unlikely(env->use_external_pmp)) {
         return tlib_extpmp_find_overlapping(addr, size, starting_index);
     }
 
-    for(i = starting_index; i < MAX_RISCV_PMPS; i++) {
+    for(i = starting_index; i < env->pmp_entry_count; i++) {
         a_field = pmp_get_a_field(env->pmp_state.pmp[i].cfg_reg);
         if(a_field == PMP_AMATCH_OFF) {
             continue;
@@ -372,7 +377,7 @@ int pmp_get_access(CPUState *env, target_ulong addr, target_ulong size, int acce
     int ret = -1;
     target_ulong s = 0;
     target_ulong e = 0;
-    addr &= cpu->pmp_addr_mask;
+    addr &= ((cpu->pmp_addr_mask << 2) | 0x3);
 
     if(unlikely(env->use_external_pmp)) {
         return tlib_extpmp_get_access(addr, size, access_type);
@@ -395,13 +400,14 @@ int pmp_get_access(CPUState *env, target_ulong addr, target_ulong size, int acce
         if(priv == PRV_M) {
             return (env->mseccfg & MSECCFG_MMWP) ? 0 : PMP_READ | PMP_WRITE | PMP_EXEC;
         } else {
-            return riscv_has_additional_ext(env, RISCV_FEATURE_SMEPMP) ? 0 : PMP_READ | PMP_WRITE | PMP_EXEC;
+            /* S/U-mode accesses fail if any PMP entry is implemented, even if all are OFF */
+            return env->pmp_entry_count > 0 ? 0 : PMP_READ | PMP_WRITE | PMP_EXEC;
         }
     }
 
     /* 1.10 draft priv spec states there is an implicit order
          from low to high */
-    for(i = 0; i < MAX_RISCV_PMPS; i++) {
+    for(i = 0; i < env->pmp_entry_count; i++) {
         s = pmp_is_in_range(env, i, addr);
         e = pmp_is_in_range(env, i, addr + size - 1);
         const uint8_t a_field = pmp_get_a_field(env->pmp_state.pmp[i].cfg_reg);
@@ -456,7 +462,7 @@ void pmpcfg_csr_write(CPUState *env, uint32_t reg_index, target_ulong val)
 {
     int i;
     uint8_t cfg_val;
-    uint32_t base_offset = reg_index * sizeof(target_ulong);
+    uint32_t base_offset;
 
     if(unlikely(env->use_external_pmp)) {
         return tlib_extpmp_cfg_csr_write(reg_index, val);
@@ -470,12 +476,20 @@ void pmpcfg_csr_write(CPUState *env, uint32_t reg_index, target_ulong val)
     //  there is NO pmpcfg1
     //  pmpcfg2 = [pmp8cfg, pmp9cfg, ..., pmp15cfg]
     //  so we obtain the effective index by dividing by 2
-    if(reg_index % 2 != 0) {
-        PMP_DEBUG("ignoring write - incorrect address");
-        return;
+    if(unlikely(reg_index % 2 != 0)) {
+        tlib_printf(LOG_LEVEL_WARNING, "Attempted illegal write to pmpcfg register with odd-numbered index (%d)", reg_index);
+        helper_raise_illegal_instruction(env);
     }
-    base_offset /= 2;
+    reg_index /= 2;
 #endif
+    base_offset = reg_index * sizeof(target_ulong);
+    //  PMP entry counts are multiples of 16, so if the first entry exists (at `base_offset`),
+    //  the last entry will exist too (at `base_offset + sizeof(target_ulong)`)
+    if(unlikely(base_offset >= env->pmp_entry_count)) {
+        tlib_printf(LOG_LEVEL_WARNING, "Attempted illegal write to pmpcfg entry beyond entry count (%d, entry count is %d)",
+                    base_offset, env->pmp_entry_count);
+        helper_raise_illegal_instruction(env);
+    }
 
     for(i = 0; i < sizeof(target_ulong); i++) {
         //  Bits 5 and 6 are WARL since Priviledged ISA 1.11
@@ -493,7 +507,7 @@ target_ulong pmpcfg_csr_read(CPUState *env, uint32_t reg_index)
     int i;
     target_ulong cfg_val = 0;
     uint8_t val = 0;
-    uint32_t base_offset = reg_index * sizeof(target_ulong);
+    uint32_t base_offset;
 
     if(unlikely(env->use_external_pmp)) {
         return tlib_extpmp_cfg_csr_read(reg_index);
@@ -502,8 +516,19 @@ target_ulong pmpcfg_csr_read(CPUState *env, uint32_t reg_index)
 #if defined(TARGET_RISCV64)
     //  for RV64 only even pmpcfg registers are used
     //  see a comment in pmpcfg_csr_write for details
-    base_offset /= 2;
+    if(unlikely(reg_index % 2 != 0)) {
+        tlib_printf(LOG_LEVEL_WARNING, "Attempted illegal read from pmpcfg register with odd-numbered index (%d)", reg_index);
+        helper_raise_illegal_instruction(env);
+    }
+    reg_index /= 2;
 #endif
+    base_offset = reg_index * sizeof(target_ulong);
+    //  Same logic as in pmpcfg_csr_write
+    if(unlikely(base_offset >= env->pmp_entry_count)) {
+        tlib_printf(LOG_LEVEL_WARNING, "Attempted illegal read from pmpcfg entry beyond entry count (%d, entry count is %d)",
+                    base_offset, env->pmp_entry_count);
+        helper_raise_illegal_instruction(env);
+    }
 
     for(i = 0; i < sizeof(target_ulong); i++) {
         val = pmp_read_cfg(env, base_offset + i);
@@ -526,16 +551,19 @@ void pmpaddr_csr_write(CPUState *env, uint32_t addr_index, target_ulong val)
 
     PMP_DEBUG("hart " TARGET_FMT_ld " writes: addr%d, val: 0x" TARGET_FMT_lx, env->mhartid, addr_index, val);
 
-    if(addr_index < MAX_RISCV_PMPS) {
-        if(!pmp_is_locked(env, addr_index) || env->mseccfg & MSECCFG_RLB) {
-            env->pmp_state.pmp[addr_index].addr_reg = val & cpu->pmp_addr_mask;
-            pmp_update_rule(env, addr_index);
-        } else {
-            PMP_DEBUG("ignoring pmpaddr write - locked");
-        }
-    } else {
-        PMP_DEBUG("ignoring pmpaddr write - out of bounds");
+    if(addr_index >= env->pmp_entry_count) {
+        tlib_printf(LOG_LEVEL_WARNING, "Attempted illegal write to pmpaddr register beyond entry count (%d, entry count is %d)",
+                    addr_index, env->pmp_entry_count);
+        helper_raise_illegal_instruction(env);
     }
+
+    if(pmp_is_locked(env, addr_index) && !(env->mseccfg & MSECCFG_RLB)) {
+        PMP_DEBUG("ignoring pmpaddr write - locked");
+        return;
+    }
+    //  No bit shift, since this is a raw write into the register
+    env->pmp_state.pmp[addr_index].addr_reg = val & cpu->pmp_addr_mask;
+    pmp_update_rule(env, addr_index);
 }
 
 /*
@@ -549,12 +577,14 @@ target_ulong pmpaddr_csr_read(CPUState *env, uint32_t addr_index)
 
     PMP_DEBUG("hart " TARGET_FMT_ld "  reads: addr%d, val: 0x" TARGET_FMT_lx, env->mhartid, addr_index,
               env->pmp_state.pmp[addr_index].addr_reg);
-    if(addr_index < MAX_RISCV_PMPS) {
-        return env->pmp_state.pmp[addr_index].addr_reg;
-    } else {
-        PMP_DEBUG("ignoring read - out of bounds");
-        return 0;
+
+    if(addr_index >= env->pmp_entry_count) {
+        tlib_printf(LOG_LEVEL_WARNING, "Attempted illegal read from pmpaddr register beyond entry count (%d, entry count is %d)",
+                    addr_index, env->pmp_entry_count);
+        helper_raise_illegal_instruction(env);
     }
+
+    return env->pmp_state.pmp[addr_index].addr_reg;
 }
 
 bool pmp_is_any_region_locked(CPUState *env)
@@ -563,7 +593,7 @@ bool pmp_is_any_region_locked(CPUState *env)
         return tlib_extpmp_is_any_region_locked();
     }
 
-    for(int i = 0; i < MAX_RISCV_PMPS; i++) {
+    for(int i = 0; i < env->pmp_entry_count; i++) {
         if(pmp_is_locked(env, i)) {
             return true;
         }

@@ -58,7 +58,6 @@ void handle_interrupt(CPUState *env, int mask);
 void tlib_raise_interrupt(uint32_t exception)
 {
     tlib_set_mip_bit(exception, 1);
-    env->exception_index = exception;
     if(cpu->custom_interrupts & (1UL << exception)) {
         cpu_interrupt(cpu, RISCV_CPU_INTERRUPT_CUSTOM);
     } else {
@@ -159,9 +158,11 @@ void tlib_allow_additional_feature(uint32_t feature)
         case RISCV_FEATURE_ZBB:
         case RISCV_FEATURE_ZBC:
         case RISCV_FEATURE_ZBS:
+        case RISCV_FEATURE_ZBKB:
         case RISCV_FEATURE_ZICSR:
         case RISCV_FEATURE_ZIFENCEI:
         case RISCV_FEATURE_ZACAS:
+        case RISCV_FEATURE_ZICOND:
             //  No dependencies
             break;
         case RISCV_FEATURE_ZCB:
@@ -189,6 +190,13 @@ void tlib_mark_feature_silent(uint32_t feature_bit, uint32_t value)
 }
 
 EXC_VOID_2(tlib_mark_feature_silent, uint32_t, feature_bit, uint32_t, value)
+
+void tlib_set_pic_fast_interrupt_redirect_mode(bool mode)
+{
+    cpu->pic_fast_interrupt_redirect_enabled = mode;
+}
+
+EXC_VOID_1(tlib_set_pic_fast_interrupt_redirect_mode, bool, mode)
 
 uint32_t tlib_is_feature_enabled(uint32_t feature_bit)
 {
@@ -473,14 +481,26 @@ void tlib_enable_external_pmp(bool value)
 
 EXC_VOID_1(tlib_enable_external_pmp, bool, value)
 
+static_assert(MAX_RISCV_PMPS >= 64, "Pre-defined PMP entry count must not be lesser than max settable count");
+void tlib_set_pmp_entry_count(uint32_t entry_count)
+{
+    if(entry_count != 0 && entry_count != 16 && entry_count != 64) {
+        tlib_abortf("Unexpected PMP entry count %d, only 0, 16, and 64 are allowed", entry_count);
+        return;
+    }
+    cpu->pmp_entry_count = entry_count;
+}
+
+EXC_VOID_1(tlib_set_pmp_entry_count, uint32_t, max_entry_count)
+
 void tlib_set_pmpaddr(uint32_t index, uint64_t start_address, uint64_t end_address)
 {
-    if(index < MAX_RISCV_PMPS) {
-        cpu->pmp_state.addr[index].sa = start_address & cpu->pmp_addr_mask;
-        cpu->pmp_state.addr[index].ea = end_address & cpu->pmp_addr_mask;
+    if(index < cpu->pmp_entry_count) {
+        cpu->pmp_state.addr[index].sa = start_address & ((cpu->pmp_addr_mask << 2) | 0x3);
+        cpu->pmp_state.addr[index].ea = end_address & ((cpu->pmp_addr_mask << 2) | 0x3);
     } else {
         tlib_printf(LOG_LEVEL_ERROR, "Tried to set the address of PMP entry %u but the maximum index is %u, write ignored", index,
-                    MAX_RISCV_PMPS - 1);
+                    cpu->pmp_entry_count - 1);
     }
 }
 EXC_VOID_3(tlib_set_pmpaddr, uint32_t, index, uint64_t, start_address, uint64_t, end_address)

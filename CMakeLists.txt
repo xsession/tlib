@@ -117,13 +117,17 @@ string (TOLOWER "${TARGET_ARCH}" TARGET_ACTUAL_ARCH)
 
 if("${TARGET_ACTUAL_ARCH}" STREQUAL "arm-m")
     set (TARGET_ACTUAL_ARCH "arm")
-    set (ARM_M_DEF -DTARGET_PROTO_ARM_M=1)
+    set (ARM_EXTRA_DEF -DTARGET_PROTO_ARM_M=1)
 elseif("${TARGET_ACTUAL_ARCH}" STREQUAL "ppc64")
     set (TARGET_ACTUAL_ARCH "ppc")
 elseif("${TARGET_ACTUAL_ARCH}" STREQUAL "riscv64")
     set (TARGET_ACTUAL_ARCH "riscv")
 elseif("${TARGET_ACTUAL_ARCH}" STREQUAL "x86_64")
     set (TARGET_ACTUAL_ARCH "i386")
+elseif("${TARGET_ACTUAL_ARCH}" STREQUAL "arm-experimental")
+    set (TARGET_ACTUAL_ARCH "arm64")
+    # TODO: TGAU: Remove TARGET_ARM64 after fixing compilation errors due to undefined TARGET_AARCH64
+    set (ARM_EXTRA_DEF "-DTARGET_ARMV7")
 endif()
 
 # Let's make TARGET_ACTUAL_ARCH available in CMakes adding tlib subdirectory. Using PARENT_SCOPE
@@ -192,13 +196,17 @@ add_definitions (
 
     -DTARGET_LONG_BITS=${TARGET_WORD_SIZE}
     -DTARGET_INSN_START_EXTRA_WORDS=${TARGET_INSN_START_EXTRA_WORDS}
-    ${ARM_M_DEF}
+    ${ARM_EXTRA_DEF}
 
     -DTCG_TARGET_${HOST_ARCH_U}
     -DTLIB_COMMIT=${TLIB_COMMIT_SHA}
     ${BIG_ENDIAN_DEF}
     ${DEBUG_DEF}
     )
+
+if(FAIL_ON_WARNINGS)
+    add_definitions(-Werror)
+endif()
 
 if("${TARGET_ACTUAL_ARCH}" STREQUAL "arm" OR "${TARGET_ACTUAL_ARCH}" STREQUAL "arm64")
     file (GLOB ARM_COMMON_SRC "arch/arm_common/*.c")
@@ -239,10 +247,13 @@ else()
     set(PTREAD_OPT pthread)
 endif()
 
-# On x86_64 Linux, the memcpy function was modified in GNU libc v2.14.
-# It'd be impossible to run tlib without this wrapping with older libc.
-if(${CMAKE_HOST_SYSTEM_NAME} STREQUAL Linux AND ${HOST_ARCH} STREQUAL i386 AND ${HOST_WORD_SIZE} EQUAL 64)
-    set(WRAP_MEMCPY_OPT -Wl,--wrap=memcpy)
+# It'd be impossible to run tlib without this wrapping with older GLIBC.
+# The `pthread_*` functions have been updated in GLIBC v2.34 while `log` and `pow` in GLIBC v2.29.
+include(CheckSymbolExists)
+check_symbol_exists(__GLIBC__ "features.h" HAVE_GLIBC)
+
+if(${CMAKE_HOST_SYSTEM_NAME} STREQUAL Linux AND ${HOST_ARCH} STREQUAL i386 AND ${HOST_WORD_SIZE} EQUAL 64 AND HAVE_GLIBC)
+    set(OLD_GLIBC_WRAPPERS -Wl,--wrap=pthread_mutexattr_destroy -Wl,--wrap=pthread_mutexattr_init -Wl,--wrap=pthread_mutexattr_setrobust -Wl,--wrap=log -Wl,--wrap=pow)
 endif()
 
 # -z flag does not work on Windows
@@ -251,7 +262,7 @@ if ((NOT (${CMAKE_HOST_SYSTEM_NAME} MATCHES "(Windows|CYGWIN)" )) AND ("${C_COMP
 endif()
 
 target_link_libraries (tlib
-    ${WRAP_MEMCPY_OPT}
+    ${OLD_GLIBC_WRAPPERS}
     -fPIC
     ${Z_OPTS}
 

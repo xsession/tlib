@@ -39,6 +39,13 @@
 #include "ttable.h"
 #include "cpu_common.h"
 
+#define TGAU_LOG_TODO(X) tlib_printf(LOG_LEVEL_ERROR, "%s:%d TODO: TGAU: %s", __func__, __LINE__, (X))
+#define TGAU_ABORT_TODO(X)                                            \
+    do {                                                              \
+        tlib_abortf("%s:%d TODO: TGAU: %s", __func__, __LINE__, (X)); \
+        __builtin_unreachable();                                      \
+    } while(0)
+
 #define CPU_PC(env) (is_a64(env) ? env->pc : env->regs[15])
 
 //  Copied from our 'arm/helper.c'.
@@ -252,6 +259,10 @@ typedef struct {
     uint32_t map, init, supported;
 } ARMVQMap;
 
+#define DISAS_FLAGS_THUMB   3
+#define DISAS_FLAGS_AARCH32 2
+#define DISAS_FLAGS_AARCH64 0
+
 #define ARM_CPUID(env) (env->cp15.c0_cpuid)
 
 typedef struct ARMCoreConfig {
@@ -359,7 +370,6 @@ typedef struct ARMCoreConfig {
 
     /* DCZ blocksize, in log_2(words), ie low 4 bits of DCZID_EL0 */
     uint32_t dcz_blocksize;
-    uint64_t rvbar_prop; /* Property/input signals.  */
 
     /* Configurable aspects of GIC cpu interface (which is part of the CPU) */
     int gic_num_lrs;  /* number of list registers */

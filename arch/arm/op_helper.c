@@ -44,8 +44,48 @@ uint32_t HELPER(neon_tbl)(uint32_t ireg, uint32_t def, uint32_t rn, uint32_t max
     return val;
 }
 
+/* Faults raised during instruction fetch happen while the block is being translated, i.e. before
+ * any instruction is executed. The fault consumes the step of the instruction being fetched, and
+ * we need to account for that in the instructions count to avoid executing the first instruction
+ * of the exception handler in the same step. */
+static void account_for_code_fetch_fault(CPUState *env)
+{
+    cpu_sync_instructions_count(env);
+    if(env->instructions_count_value < env->instructions_count_limit) {
+        env->instructions_count_value++;
+        env->instructions_count_total_value++;
+    }
+}
+
+#ifdef TARGET_PROTO_ARM_M
+void TLIB_NORETURN arch_raise_code_fetch_abort_impl(CPUState *env, target_ulong addr, const char *reason)
+{
+    /* Armv8-M ARM:
+     *   - RDDJJ Unless otherwise stated, BFAR is updated only for a synchronous BusFault on a data access.
+     *   (and the MemI pseudocode operation does not state otherwise)
+     *
+     * Unlike tlib_raise_precise_bus_fault(), neither the v7m.exception_phase check nor
+     * CCR.BFHFNMIGN applies here, as BFHFNMIGN only suppresses BusFaults from data accesses
+     * and we are now raising an instruction fetch BusFault.
+     *
+     * NVIC decides whether the BusFault is taken, escalated to HardFault, or causes Lockup. */
+
+    tlib_assert(env->v7m.exception_phase == V7M_EXCEPTION_PHASE_NONE);
+    tlib_assert(env->v7m.exception_phase_fault == 0);
+
+    tlib_printf(LOG_LEVEL_WARNING, "Trying to execute code %s at 0x" TARGET_FMT_lx ", raising a BusFault\n", reason, addr);
+    env->v7m.bus_fault_status |= BUS_FAULT_IBUSERR;
+    env->exception_index = EXCP_BUS_FAULT;
+    account_for_code_fetch_fault(env);
+    cpu_loop_exit_without_hook(env);
+}
+#endif
+
 void arch_raise_mmu_fault_exception(CPUState *env, int errcode, int access_type, target_ulong address, void *retaddr)
 {
+    if(access_type == ACCESS_INST_FETCH) {
+        account_for_code_fetch_fault(env);
+    }
     //  access_type == CODE ACCESS - do not fire block_end hooks!
     cpu_loop_exit_restore(env, (uintptr_t)retaddr, access_type != ACCESS_INST_FETCH);
 }
@@ -207,6 +247,12 @@ void HELPER(wfi)(void)
 
 void HELPER(wfe)(void)
 {
+    /* WFE should finish immediatly if an event register is set. */
+    if(env->event_register) {
+        env->event_register = 0;
+        return;
+    }
+
     env->exception_index = EXCP_WFI;
     env->wfe = 1;
 }

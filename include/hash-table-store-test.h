@@ -26,6 +26,18 @@ typedef uint64_t target_ulong __attribute__((aligned(TARGET_LONG_ALIGNMENT)));
 #define HST_UNLOCKED 0xFFFFFFFF
 #define HST_NO_CORE  0xFFFFFFFF
 
+//  Accessing peripherals invokes managed MMIO callbacks that may block, pause
+//  emulation, or otherwise wait for other cores. Before such callbacks,
+//  `unlock_dangling_locks()` releases memory locks to avoid deadlocks.
+//
+//  We assume that atomic instructions are not used to perform operations that
+//  invoke managed MMIO callbacks. If such a callback is invoked, the atomicity of the
+//  current instruction is no longer guaranteed.
+//
+//  Atomic instructions executed concurrently on other cores remain atomic
+//  because lock release paths verify ownership before unlocking, preventing a
+//  core from releasing locks held by another core.
+
 /* A single entry in the store table. */
 typedef struct {
     /*  The ID of the core that last wrote to (or reserved)
@@ -41,7 +53,7 @@ typedef int TCGv_i32;
 typedef int TCGv_i64;
 typedef struct CPUState CPUState;
 
-void initialize_store_table(store_table_entry_t *store_table, uint8_t store_table_bits, bool after_deserialization);
+void calculate_hst_mask(const CPUState *env);
 
 uint32_t get_core_id(CPUState *env);
 
@@ -68,7 +80,7 @@ void gen_store_table_lock(CPUState *env, TCGv_guestptr guest_address);
 void gen_store_table_unlock(CPUState *env, TCGv_guestptr guest_address);
 
 /* Computes which hash table entry address corresponds to the given `guest_address`. */
-uintptr_t address_hash(CPUState *cpu_env, target_ulong guest_address);
+store_table_entry_t *get_table_entry(CPUState *cpu_env, target_ulong guest_address);
 
 /* Generates code to lock a 128 bit region (two hash table entries).
  * The arguments must adhere to:

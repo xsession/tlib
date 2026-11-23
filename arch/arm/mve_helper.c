@@ -24,6 +24,7 @@
 #include "common.h"
 #include "vec_common.h"
 #include "softfloat-2.h"
+#include "host-utils.h"
 
 #define DO_ADD(N, M) ((N) + (M))
 #define DO_SUB(N, M) ((N) - (M))
@@ -286,6 +287,15 @@ DO_2OP_U(vhaddu, do_vhadd_u)
 DO_2OP_S(vhsubs, do_vhsub_s)
 DO_2OP_U(vhsubu, do_vhsub_u)
 
+#define DO_RHADD_S(N, M) (((int64_t)(N) + (M) + 1) >> 1)
+#define DO_RHADD_U(N, M) (((uint64_t)(N) + (M) + 1) >> 1)
+
+DO_2OP_S(vrhadds, DO_RHADD_S)
+DO_2OP_U(vrhaddu, DO_RHADD_U)
+
+#undef DO_RHADD_S
+#undef DO_RHADD_U
+
 /*
  * Because the computation type is at least twice as large as required,
  * these work for both signed and unsigned source types.
@@ -385,6 +395,26 @@ DO_2OP_SCALAR_S(vhadds_scalar, do_vhadd_s)
 DO_2OP_SCALAR_U(vhaddu_scalar, do_vhadd_u)
 DO_2OP_SCALAR_S(vhsubs_scalar, do_vhsub_s)
 DO_2OP_SCALAR_U(vhsubu_scalar, do_vhsub_u)
+
+#define DO_VBRSR(width, bits)                                      \
+    static inline uint32_t do_vbrsr##width(uint32_t n, uint32_t m) \
+    {                                                              \
+        m &= 0xff;                                                 \
+        if(m == 0)                                                 \
+            return 0;                                              \
+        n = revbit##bits(n);                                       \
+        if(m < (bits))                                             \
+            n >>= (bits) - m;                                      \
+        return n;                                                  \
+    }
+
+DO_VBRSR(b, 8)
+DO_VBRSR(h, 16)
+DO_VBRSR(w, 32)
+
+DO_2OP_SCALAR(vbrsrb, 1, uint8_t, do_vbrsrb)
+DO_2OP_SCALAR(vbrsrh, 2, uint16_t, do_vbrsrh)
+DO_2OP_SCALAR(vbrsrw, 4, uint32_t, do_vbrsrw)
 
 /*
  * Polynomial multiply. We can always do this generating 64 bits
@@ -657,6 +687,203 @@ DO_VLD2W(vld21w, 8, 12, 16, 20)
 #undef DO_VLD2W
 #undef DO_VLD2H
 #undef DO_VLD2B
+
+#define DO_VST4B(OP, O1, O2, O3, O4)                                          \
+    void glue(gen_mve_, OP)(DisasContext * s, uint32_t qnindx, TCGv_i32 base) \
+    {                                                                         \
+        uint16_t mask = mve_eci_mask(env);                                    \
+        int mmu_idx = context_to_mmu_index(s);                                \
+        static const uint8_t off[4] = { O1, O2, O3, O4 };                     \
+        TCGv_i32 addr = tcg_temp_local_new_i32();                             \
+        TCGv_i32 data = tcg_temp_local_new_i32();                             \
+        TCGv_i32 var = tcg_temp_local_new_i32();                              \
+        uint32_t qdoff;                                                       \
+        for(int beat = 0; beat < 4; beat++, mask >>= 4) {                     \
+            if((mask & 1) == 0) {                                             \
+                /* ECI says skip this beat */                                 \
+                continue;                                                     \
+            }                                                                 \
+            tcg_gen_movi_i32(data, 0);                                        \
+            for(int e = 3; e >= 0; e--) {                                     \
+                qdoff = mve_qreg_lane_offset_b(qnindx + e, off[beat]);        \
+                tcg_gen_shli_i32(data, data, 8);                              \
+                tcg_gen_ld8u_i32(var, cpu_env, qdoff);                        \
+                tcg_gen_or_i32(data, data, var);                              \
+            }                                                                 \
+            tcg_gen_addi_i32(addr, base, off[beat] * 4);                      \
+            tcg_gen_qemu_st32(data, addr, mmu_idx);                           \
+        }                                                                     \
+        tcg_temp_free_i32(addr);                                              \
+        tcg_temp_free_i32(data);                                              \
+        tcg_temp_free_i32(var);                                               \
+    }
+
+#define DO_VST4H(OP, O1, O2)                                                  \
+    void glue(gen_mve_, OP)(DisasContext * s, uint32_t qnindx, TCGv_i32 base) \
+    {                                                                         \
+        uint16_t mask = mve_eci_mask(env);                                    \
+        int mmu_idx = context_to_mmu_index(s);                                \
+        static const uint8_t off[4] = { O1, O1, O2, O2 };                     \
+        TCGv_i32 addr = tcg_temp_local_new_i32();                             \
+        TCGv_i32 data = tcg_temp_local_new_i32();                             \
+        TCGv_i32 var = tcg_temp_local_new_i32();                              \
+        uint32_t qdoff;                                                       \
+        for(int beat = 0, y = 0; beat < 4; beat++, mask >>= 4, y ^= 2) {      \
+            if((mask & 1) == 0) {                                             \
+                /* ECI says skip this beat */                                 \
+                continue;                                                     \
+            }                                                                 \
+            qdoff = mve_qreg_lane_offset_h(qnindx + y, off[beat]);            \
+            tcg_gen_ld16u_i32(data, cpu_env, qdoff);                          \
+            qdoff = mve_qreg_lane_offset_h(qnindx + y + 1, off[beat]);        \
+            tcg_gen_ld16u_i32(var, cpu_env, qdoff);                           \
+            tcg_gen_shli_i32(var, var, 16);                                   \
+            tcg_gen_or_i32(data, data, var);                                  \
+            tcg_gen_addi_i32(addr, base, off[beat] * 8 + (beat & 1) * 4);     \
+            tcg_gen_qemu_st32(data, addr, mmu_idx);                           \
+        }                                                                     \
+        tcg_temp_free_i32(addr);                                              \
+        tcg_temp_free_i32(data);                                              \
+        tcg_temp_free_i32(var);                                               \
+    }
+
+#define DO_VST4W(OP, O1, O2, O3, O4)                                          \
+    void glue(gen_mve_, OP)(DisasContext * s, uint32_t qnindx, TCGv_i32 base) \
+    {                                                                         \
+        uint16_t mask = mve_eci_mask(env);                                    \
+        int mmu_idx = context_to_mmu_index(s);                                \
+        static const uint8_t off[4] = { O1, O2, O3, O4 };                     \
+        TCGv_i32 addr = tcg_temp_local_new_i32();                             \
+        TCGv_i32 data = tcg_temp_local_new_i32();                             \
+        uint32_t qdoff, y;                                                    \
+        for(int beat = 0; beat < 4; beat++, mask >>= 4) {                     \
+            if((mask & 1) == 0) {                                             \
+                /* ECI says skip this beat */                                 \
+                continue;                                                     \
+            }                                                                 \
+            y = (beat + (O1 & 2)) & 3;                                        \
+            qdoff = mve_qreg_lane_offset_w(qnindx + y, off[beat] >> 2);       \
+            tcg_gen_ld_i32(data, cpu_env, qdoff);                             \
+            tcg_gen_addi_i32(addr, base, off[beat] * 4);                      \
+            tcg_gen_qemu_st32(data, addr, mmu_idx);                           \
+        }                                                                     \
+        tcg_temp_free_i32(addr);                                              \
+        tcg_temp_free_i32(data);                                              \
+    }
+
+DO_VST4B(vst40b, 0, 1, 10, 11)
+DO_VST4B(vst41b, 2, 3, 12, 13)
+DO_VST4B(vst42b, 4, 5, 14, 15)
+DO_VST4B(vst43b, 6, 7, 8, 9)
+
+DO_VST4H(vst40h, 0, 5)
+DO_VST4H(vst41h, 1, 6)
+DO_VST4H(vst42h, 2, 7)
+DO_VST4H(vst43h, 3, 4)
+
+DO_VST4W(vst40w, 0, 1, 10, 11)
+DO_VST4W(vst41w, 2, 3, 12, 13)
+DO_VST4W(vst42w, 4, 5, 14, 15)
+DO_VST4W(vst43w, 6, 7, 8, 9)
+
+#undef DO_VST4W
+#undef DO_VST4H
+#undef DO_VST4B
+
+#define DO_VST2B(OP, O1, O2, O3, O4)                                                    \
+    void glue(gen_mve_, OP)(DisasContext * s, uint32_t qnindx, TCGv_i32 base)           \
+    {                                                                                   \
+        uint16_t mask = mve_eci_mask(env);                                              \
+        int mmu_idx = context_to_mmu_index(s);                                          \
+        static const uint8_t off[4] = { O1, O2, O3, O4 };                               \
+        TCGv_i32 addr = tcg_temp_local_new_i32();                                       \
+        TCGv_i32 data = tcg_temp_local_new_i32();                                       \
+        TCGv_i32 var = tcg_temp_local_new_i32();                                        \
+        uint32_t qdoff;                                                                 \
+        for(int beat = 0; beat < 4; beat++, mask >>= 4) {                               \
+            if((mask & 1) == 0) {                                                       \
+                /* ECI says skip this beat */                                           \
+                continue;                                                               \
+            }                                                                           \
+            tcg_gen_movi_i32(data, 0);                                                  \
+            for(int e = 3; e >= 0; e--) {                                               \
+                qdoff = mve_qreg_lane_offset_b(qnindx + (e & 1), off[beat] + (e >> 1)); \
+                tcg_gen_shli_i32(data, data, 8);                                        \
+                tcg_gen_ld8u_i32(var, cpu_env, qdoff);                                  \
+                tcg_gen_or_i32(data, data, var);                                        \
+            }                                                                           \
+            tcg_gen_addi_i32(addr, base, off[beat] * 2);                                \
+            tcg_gen_qemu_st32(data, addr, mmu_idx);                                     \
+        }                                                                               \
+        tcg_temp_free_i32(addr);                                                        \
+        tcg_temp_free_i32(data);                                                        \
+        tcg_temp_free_i32(var);                                                         \
+    }
+
+#define DO_VST2H(OP, O1, O2, O3, O4)                                          \
+    void glue(gen_mve_, OP)(DisasContext * s, uint32_t qnindx, TCGv_i32 base) \
+    {                                                                         \
+        uint16_t mask = mve_eci_mask(env);                                    \
+        int mmu_idx = context_to_mmu_index(s);                                \
+        static const uint8_t off[4] = { O1, O2, O3, O4 };                     \
+        TCGv_i32 addr = tcg_temp_local_new_i32();                             \
+        TCGv_i32 data = tcg_temp_local_new_i32();                             \
+        TCGv_i32 var = tcg_temp_local_new_i32();                              \
+        uint32_t qdoff;                                                       \
+        for(int beat = 0; beat < 4; beat++, mask >>= 4) {                     \
+            if((mask & 1) == 0) {                                             \
+                /* ECI says skip this beat */                                 \
+                continue;                                                     \
+            }                                                                 \
+            qdoff = mve_qreg_lane_offset_h(qnindx + 1, off[beat]);            \
+            tcg_gen_ld16u_i32(data, cpu_env, qdoff);                          \
+            qdoff = mve_qreg_lane_offset_h(qnindx, off[beat]);                \
+            tcg_gen_shli_i32(data, data, 16);                                 \
+            tcg_gen_ld16u_i32(var, cpu_env, qdoff);                           \
+            tcg_gen_or_i32(data, data, var);                                  \
+            tcg_gen_addi_i32(addr, base, off[beat] * 4);                      \
+            tcg_gen_qemu_st32(data, addr, mmu_idx);                           \
+        }                                                                     \
+        tcg_temp_free_i32(addr);                                              \
+        tcg_temp_free_i32(data);                                              \
+        tcg_temp_free_i32(var);                                               \
+    }
+
+#define DO_VST2W(OP, O1, O2, O3, O4)                                             \
+    void glue(gen_mve_, OP)(DisasContext * s, uint32_t qnindx, TCGv_i32 base)    \
+    {                                                                            \
+        uint16_t mask = mve_eci_mask(env);                                       \
+        int mmu_idx = context_to_mmu_index(s);                                   \
+        static const uint8_t off[4] = { O1, O2, O3, O4 };                        \
+        TCGv_i32 addr = tcg_temp_local_new_i32();                                \
+        TCGv_i32 data = tcg_temp_local_new_i32();                                \
+        uint32_t qdoff;                                                          \
+        for(int beat = 0; beat < 4; beat++, mask >>= 4) {                        \
+            if((mask & 1) == 0) {                                                \
+                /* ECI says skip this beat */                                    \
+                continue;                                                        \
+            }                                                                    \
+            qdoff = mve_qreg_lane_offset_w(qnindx + (beat & 1), off[beat] >> 3); \
+            tcg_gen_ld_i32(data, cpu_env, qdoff);                                \
+            tcg_gen_addi_i32(addr, base, off[beat]);                             \
+            tcg_gen_qemu_st32(data, addr, mmu_idx);                              \
+        }                                                                        \
+        tcg_temp_free_i32(addr);                                                 \
+        tcg_temp_free_i32(data);                                                 \
+    }
+
+DO_VST2B(vst20b, 0, 2, 12, 14)
+DO_VST2B(vst21b, 4, 6, 8, 10)
+
+DO_VST2H(vst20h, 0, 1, 6, 7)
+DO_VST2H(vst21h, 2, 3, 4, 5)
+
+DO_VST2W(vst20w, 0, 4, 24, 28)
+DO_VST2W(vst21w, 8, 12, 16, 20)
+
+#undef DO_VST2W
+#undef DO_VST2H
+#undef DO_VST2B
 
 #define DO_2OP_FP_SCALAR(OP, ESIZE, TYPE, FN)                                    \
     void HELPER(glue(mve_, OP))(CPUState * env, void *vd, void *vn, uint32_t rm) \
@@ -1175,6 +1402,31 @@ DO_FP_VMAXMINV(vminnmvs, 4, float32, false, float32_minnum)
 DO_FP_VMAXMINV(vmaxnmavs, 4, float32, true, float32_maxnum)
 DO_FP_VMAXMINV(vminnmavs, 4, float32, true, float32_minnum)
 
+#define DO_VABAV(OP, ESIZE, TYPE)                                                    \
+    uint32_t HELPER(glue(mve_, OP))(CPUState * env, void *vn, void *vm, uint32_t ra) \
+    {                                                                                \
+        uint16_t mask = mve_element_mask(env);                                       \
+        unsigned int e;                                                              \
+        TYPE *m = vm, *n = vn;                                                       \
+        for(e = 0; e < 16 / ESIZE; e++, mask >>= ESIZE) {                            \
+            if(mask & 1) {                                                           \
+                int64_t n0 = n[H##ESIZE(e)];                                         \
+                int64_t m0 = m[H##ESIZE(e)];                                         \
+                uint32_t r = n0 >= m0 ? (n0 - m0) : (m0 - n0);                       \
+                ra += r;                                                             \
+            }                                                                        \
+        }                                                                            \
+        mve_advance_vpt(env);                                                        \
+        return ra;                                                                   \
+    }
+
+DO_VABAV(vabavsb, 1, int8_t)
+DO_VABAV(vabavsh, 2, int16_t)
+DO_VABAV(vabavsw, 4, int32_t)
+DO_VABAV(vabavub, 1, uint8_t)
+DO_VABAV(vabavuh, 2, uint16_t)
+DO_VABAV(vabavuw, 4, uint32_t)
+
 void HELPER(mve_vpsel)(CPUState *env, void *vd, void *vn, void *vm)
 {
     /*
@@ -1405,6 +1657,44 @@ DO_VCVT_FIXED(vcvt_fu, 4, uint32_t, helper_vfp_touls)
 
 #undef DO_VCVT_FIXED
 
+/* Rounding with a specified rmode */
+#define DO_RMODE_ROUNDING(OP, ESIZE, TYPE, FN)                                                                    \
+    void HELPER(glue(mve_, OP))(CPUState * env, void *vd, void *vm, uint32_t rmode)                               \
+    {                                                                                                             \
+        TYPE *d = vd, *m = vm;                                                                                    \
+        TYPE r;                                                                                                   \
+        uint16_t mask = mve_element_mask(env);                                                                    \
+        unsigned int e;                                                                                           \
+        float_status *fpst;                                                                                       \
+        float_status scratch_fpst;                                                                                \
+        float_status *base_fpst = (ESIZE == 2) ? &env->vfp.standard_fp_status_f16 : &env->vfp.standard_fp_status; \
+        uint32_t prev_rmode = get_float_rounding_mode(base_fpst);                                                 \
+        set_float_rounding_mode(rmode, base_fpst);                                                                \
+        for(e = 0; e < 16 / ESIZE; e++, mask >>= ESIZE) {                                                         \
+            if((mask & MAKE_64BIT_MASK(0, ESIZE)) == 0) {                                                         \
+                continue;                                                                                         \
+            }                                                                                                     \
+            fpst = base_fpst;                                                                                     \
+            if(!(mask & 1)) {                                                                                     \
+                /* We need the result but without updating flags */                                               \
+                scratch_fpst = *fpst;                                                                             \
+                fpst = &scratch_fpst;                                                                             \
+            }                                                                                                     \
+            r = FN(m[H##ESIZE(e)], fpst);                                                                         \
+            mergemask(&d[H##ESIZE(e)], r, mask);                                                                  \
+        }                                                                                                         \
+        set_float_rounding_mode(prev_rmode, base_fpst);                                                           \
+        mve_advance_vpt(env);                                                                                     \
+    }
+
+DO_RMODE_ROUNDING(vcvt_s_rm_s, 4, uint32_t, helper_vfp_tosis)
+DO_RMODE_ROUNDING(vcvt_u_rm_s, 4, uint32_t, helper_vfp_touis)
+
+DO_RMODE_ROUNDING(vrint_rm_s, 4, uint32_t, helper_rints)
+DO_RMODE_ROUNDING(vrintx_rm_s, 4, uint32_t, helper_rints_exact)
+
+#undef DO_RMODE_ROUNDING
+
 #define DO_1OP_IMM(OP, FN)                                               \
     void HELPER(glue(mve_, OP))(CPUState * env, void *vda, uint64_t imm) \
     {                                                                    \
@@ -1478,6 +1768,58 @@ DO_1OP_IMM(vorri, DO_ORRI)
         }                                                                     \
         mve_advance_vpt(env);                                                 \
     }
+
+static void do_vadc(CPUState *env, uint32_t *d, uint32_t *n, uint32_t *m, uint32_t inv, uint32_t carry_in, bool update_flags)
+{
+    uint16_t mask = mve_element_mask(env);
+    unsigned int e;
+
+    /* If any additions trigger, we will update flags. */
+    if(mask & 0x1111) {
+        update_flags = true;
+    }
+
+    for(e = 0; e < 16 / 4; e++, mask >>= 4) {
+        uint64_t r = carry_in;
+        r += n[H4(e)];
+        r += m[H4(e)] ^ inv;
+        if(mask & 1) {
+            carry_in = r >> 32;
+        }
+        mergemask(&d[H4(e)], r, mask);
+    }
+
+    if(update_flags) {
+        /* Store C, clear NZV.
+         * We know that NZCV bits are contained in vfp.xregs[ARM_VFP_FPSCR] so there's no need to call vfp_get/set_fpscr
+         */
+        env->vfp.xregs[ARM_VFP_FPSCR] &= ~FIELD_MASK(VFP_FPSCR, NZCV);
+        env->vfp.xregs[ARM_VFP_FPSCR] |= carry_in * FIELD_MASK(VFP_FPSCR, C);
+    }
+    mve_advance_vpt(env);
+}
+
+void HELPER(mve_vadc)(CPUState *env, void *vd, void *vn, void *vm)
+{
+    bool carry_in = env->vfp.xregs[ARM_VFP_FPSCR] & FIELD_MASK(VFP_FPSCR, C);
+    do_vadc(env, vd, vn, vm, 0, carry_in, false);
+}
+
+void HELPER(mve_vsbc)(CPUState *env, void *vd, void *vn, void *vm)
+{
+    bool carry_in = env->vfp.xregs[ARM_VFP_FPSCR] & FIELD_MASK(VFP_FPSCR, C);
+    do_vadc(env, vd, vn, vm, -1, carry_in, false);
+}
+
+void HELPER(mve_vadci)(CPUState *env, void *vd, void *vn, void *vm)
+{
+    do_vadc(env, vd, vn, vm, 0, 0, true);
+}
+
+void HELPER(mve_vsbci)(CPUState *env, void *vd, void *vn, void *vm)
+{
+    do_vadc(env, vd, vn, vm, -1, 1, true);
+}
 
 #define DO_VCADD(OP, ESIZE, TYPE, FN0, FN1)                                   \
     void HELPER(glue(mve_, OP))(CPUState * env, void *vd, void *vn, void *vm) \
@@ -1576,6 +1918,40 @@ static inline int32_t do_sat_bhs(int64_t val, int64_t min, int64_t max, bool *sa
 #define DO_UQSUB_H(N, M, satp) do_sat_bhs((int64_t)N - M, 0, UINT16_MAX, satp)
 #define DO_UQSUB_W(N, M, satp) do_sat_bhs((int64_t)N - M, 0, UINT32_MAX, satp)
 
+#define DO_1OP_SAT(OP, ESIZE, TYPE, FN)                                 \
+    void HELPER(mve_##OP)(CPUState * env, void *vd, void *vm)           \
+    {                                                                   \
+        TYPE *d = vd, *m = vm;                                          \
+        uint16_t mask = mve_element_mask(env);                          \
+        unsigned int e;                                                 \
+        bool qc = false;                                                \
+        for(e = 0; e < 16 / ESIZE; e++, mask >>= ESIZE) {               \
+            bool sat = false;                                           \
+            mergemask(&d[H##ESIZE(e)], FN(m[H##ESIZE(e)], &sat), mask); \
+            qc |= sat & mask & 1;                                       \
+        }                                                               \
+        if(qc) {                                                        \
+            env->vfp.qc = qc;                                           \
+        }                                                               \
+        mve_advance_vpt(env);                                           \
+    }
+
+#define DO_VQABS_B(N, SATP) do_sat_bhs(DO_ABS((int64_t)N), INT8_MIN, INT8_MAX, SATP)
+#define DO_VQABS_H(N, SATP) do_sat_bhs(DO_ABS((int64_t)N), INT16_MIN, INT16_MAX, SATP)
+#define DO_VQABS_W(N, SATP) do_sat_bhs(DO_ABS((int64_t)N), INT32_MIN, INT32_MAX, SATP)
+
+#define DO_VQNEG_B(N, SATP) do_sat_bhs(-(int64_t)N, INT8_MIN, INT8_MAX, SATP)
+#define DO_VQNEG_H(N, SATP) do_sat_bhs(-(int64_t)N, INT16_MIN, INT16_MAX, SATP)
+#define DO_VQNEG_W(N, SATP) do_sat_bhs(-(int64_t)N, INT32_MIN, INT32_MAX, SATP)
+
+DO_1OP_SAT(vqabsb, 1, int8_t, DO_VQABS_B)
+DO_1OP_SAT(vqabsh, 2, int16_t, DO_VQABS_H)
+DO_1OP_SAT(vqabsw, 4, int32_t, DO_VQABS_W)
+
+DO_1OP_SAT(vqnegb, 1, int8_t, DO_VQNEG_B)
+DO_1OP_SAT(vqnegh, 2, int16_t, DO_VQNEG_H)
+DO_1OP_SAT(vqnegw, 4, int32_t, DO_VQNEG_W)
+
 /* provide unsigned 2-op shift helpers for all sizes */
 #define DO_2SHIFT_U(OP, FN)           \
     DO_2SHIFT(OP##b, 1, uint8_t, FN)  \
@@ -1620,6 +1996,95 @@ DO_2OP_SAT(vqaddub, 1, uint8_t, DO_UQADD_B)
 DO_2OP_SAT(vqadduh, 2, uint16_t, DO_UQADD_H)
 DO_2OP_SAT(vqadduw, 4, uint32_t, DO_UQADD_W)
 
+static inline int32_t do_qdmullh(int16_t n, int16_t m, bool *sat)
+{
+    int64_t r = ((int64_t)n * m) * 2;
+    return do_sat_bhs(r, INT32_MIN, INT32_MAX, sat);
+}
+
+static inline int64_t do_qdmullw(int32_t n, int32_t m, bool *sat)
+{
+    /* The multiply can't overflow, but the doubling might */
+    int64_t r = (int64_t)n * m;
+    if(r > INT64_MAX / 2) {
+        *sat = true;
+        return INT64_MAX;
+    } else if(r < INT64_MIN / 2) {
+        *sat = true;
+        return INT64_MIN;
+    } else {
+        return r * 2;
+    }
+}
+
+#define SATMASK16B 1
+#define SATMASK16T (1 << 2)
+#define SATMASK32  ((1 << 4) | 1)
+
+/*
+ * Long saturating ops
+ */
+#define DO_2OP_SAT_L(OP, TOP, ESIZE, TYPE, LESIZE, LTYPE, FN, SATMASK)        \
+    void HELPER(glue(mve_, OP))(CPUState * env, void *vd, void *vn, void *vm) \
+    {                                                                         \
+        LTYPE *d = vd;                                                        \
+        TYPE *n = vn, *m = vm;                                                \
+        uint16_t mask = mve_element_mask(env);                                \
+        unsigned int le;                                                      \
+        bool qc = false;                                                      \
+        for(le = 0; le < 16 / LESIZE; le++, mask >>= LESIZE) {                \
+            bool sat = false;                                                 \
+            LTYPE op1 = n[H##ESIZE(le * 2 + TOP)];                            \
+            LTYPE op2 = m[H##ESIZE(le * 2 + TOP)];                            \
+            mergemask(&d[H##LESIZE(le)], FN(op1, op2, &sat), mask);           \
+            qc |= sat && (mask & SATMASK);                                    \
+        }                                                                     \
+        if(qc) {                                                              \
+            env->vfp.qc = qc;                                                 \
+        }                                                                     \
+        mve_advance_vpt(env);                                                 \
+    }
+
+DO_2OP_SAT_L(vqdmullbh, 0, 2, int16_t, 4, int32_t, do_qdmullh, SATMASK16B)
+DO_2OP_SAT_L(vqdmullbw, 0, 4, int32_t, 8, int64_t, do_qdmullw, SATMASK32)
+DO_2OP_SAT_L(vqdmullth, 1, 2, int16_t, 4, int32_t, do_qdmullh, SATMASK16T)
+DO_2OP_SAT_L(vqdmulltw, 1, 4, int32_t, 8, int64_t, do_qdmullw, SATMASK32)
+
+/*
+ * Long saturating scalar ops. As with DO_2OP_L, TYPE and H are for the
+ * input (smaller) type and LESIZE, LTYPE, LH for the output (long) type.
+ * SATMASK specifies which bits of the predicate mask matter for determining
+ * whether to propagate a saturation indication into FPSCR.QC -- for
+ * the 16x16->32 case we must check only the bit corresponding to the T or B
+ * half that we used, but for the 32x32->64 case we propagate if the mask
+ * bit is set for either half.
+ */
+#define DO_2OP_SAT_SCALAR_L(OP, TOP, ESIZE, TYPE, LESIZE, LTYPE, FN, SATMASK)    \
+    void HELPER(glue(mve_, OP))(CPUState * env, void *vd, void *vn, uint32_t rm) \
+    {                                                                            \
+        LTYPE *d = vd;                                                           \
+        TYPE *n = vn;                                                            \
+        TYPE m = rm;                                                             \
+        uint16_t mask = mve_element_mask(env);                                   \
+        unsigned int le;                                                         \
+        bool qc = false;                                                         \
+        for(le = 0; le < 16 / LESIZE; le++, mask >>= LESIZE) {                   \
+            bool sat = false;                                                    \
+            LTYPE r = FN((LTYPE)n[H##ESIZE(le * 2 + TOP)], m, &sat);             \
+            mergemask(&d[H##LESIZE(le)], r, mask);                               \
+            qc |= sat && (mask & SATMASK);                                       \
+        }                                                                        \
+        if(qc) {                                                                 \
+            env->vfp.qc = qc;                                                    \
+        }                                                                        \
+        mve_advance_vpt(env);                                                    \
+    }
+
+DO_2OP_SAT_SCALAR_L(vqdmullb_scalarh, 0, 2, int16_t, 4, int32_t, do_qdmullh, SATMASK16B)
+DO_2OP_SAT_SCALAR_L(vqdmullb_scalarw, 0, 4, int32_t, 8, int64_t, do_qdmullw, SATMASK32)
+DO_2OP_SAT_SCALAR_L(vqdmullt_scalarh, 1, 2, int16_t, 4, int32_t, do_qdmullh, SATMASK16T)
+DO_2OP_SAT_SCALAR_L(vqdmullt_scalarw, 1, 4, int32_t, 8, int64_t, do_qdmullw, SATMASK32)
+
 DO_2OP_SAT_SCALAR(vqadds_scalarb, 1, int8_t, DO_SQADD_B)
 DO_2OP_SAT_SCALAR(vqadds_scalarh, 2, int16_t, DO_SQADD_H)
 DO_2OP_SAT_SCALAR(vqadds_scalarw, 4, int32_t, DO_SQADD_W)
@@ -1640,6 +2105,33 @@ DO_2OP_SAT_SCALAR(vqsubu_scalarw, 4, uint32_t, DO_UQSUB_W)
 DO_2OP_SAT_SCALAR(vqsubs_scalarb, 1, int8_t, DO_SQSUB_B)
 DO_2OP_SAT_SCALAR(vqsubs_scalarh, 2, int16_t, DO_SQSUB_H)
 DO_2OP_SAT_SCALAR(vqsubs_scalarw, 4, int32_t, DO_SQSUB_W)
+/*
+ * For QDMULH and QRDMULH we simplify "double and shift by esize" into
+ * "shift by esize-1", adjusting the QRDMULH rounding constant to match.
+ */
+#define DO_QDMULH_B(n, m, s) do_sat_bhs(((int64_t)n * m) >> 7, INT8_MIN, INT8_MAX, s)
+#define DO_QDMULH_H(n, m, s) do_sat_bhs(((int64_t)n * m) >> 15, INT16_MIN, INT16_MAX, s)
+#define DO_QDMULH_W(n, m, s) do_sat_bhs(((int64_t)n * m) >> 31, INT32_MIN, INT32_MAX, s)
+
+#define DO_QRDMULH_B(n, m, s) do_sat_bhs(((int64_t)n * m + (1 << 6)) >> 7, INT8_MIN, INT8_MAX, s)
+#define DO_QRDMULH_H(n, m, s) do_sat_bhs(((int64_t)n * m + (1 << 14)) >> 15, INT16_MIN, INT16_MAX, s)
+#define DO_QRDMULH_W(n, m, s) do_sat_bhs(((int64_t)n * m + (1 << 30)) >> 31, INT32_MIN, INT32_MAX, s)
+
+DO_2OP_SAT(vqdmulhb, 1, int8_t, DO_QDMULH_B)
+DO_2OP_SAT(vqdmulhh, 2, int16_t, DO_QDMULH_H)
+DO_2OP_SAT(vqdmulhw, 4, int32_t, DO_QDMULH_W)
+
+DO_2OP_SAT(vqrdmulhb, 1, int8_t, DO_QRDMULH_B)
+DO_2OP_SAT(vqrdmulhh, 2, int16_t, DO_QRDMULH_H)
+DO_2OP_SAT(vqrdmulhw, 4, int32_t, DO_QRDMULH_W)
+
+DO_2OP_SAT_SCALAR(vqdmulh_scalarb, 1, int8_t, DO_QDMULH_B)
+DO_2OP_SAT_SCALAR(vqdmulh_scalarh, 2, int16_t, DO_QDMULH_H)
+DO_2OP_SAT_SCALAR(vqdmulh_scalarw, 4, int32_t, DO_QDMULH_W)
+
+DO_2OP_SAT_SCALAR(vqrdmulh_scalarb, 1, int8_t, DO_QRDMULH_B)
+DO_2OP_SAT_SCALAR(vqrdmulh_scalarh, 2, int16_t, DO_QRDMULH_H)
+DO_2OP_SAT_SCALAR(vqrdmulh_scalarw, 4, int32_t, DO_QRDMULH_W)
 
 #undef DO_VSHLS
 #undef DO_VSHLU
@@ -2136,6 +2628,36 @@ DO_VADDLV(vaddlvu, uint32_t, uint64_t)
 
 #undef DO_VADDLV
 
+uint32_t HELPER(mve_sqshl)(CPUState *env, uint32_t n, uint32_t shift)
+{
+    return do_sqrshl_bhs(n, (int8_t)shift, 32, false, &env->QF);
+}
+
+uint32_t HELPER(mve_uqshl)(CPUState *env, uint32_t n, uint32_t shift)
+{
+    return do_uqrshl_bhs(n, (int8_t)shift, 32, false, &env->QF);
+}
+
+uint32_t HELPER(mve_sqrshr)(CPUState *env, uint32_t n, uint32_t shift)
+{
+    return do_sqrshl_bhs(n, -(int8_t)shift, 32, true, &env->QF);
+}
+
+uint32_t HELPER(mve_uqrshl)(CPUState *env, uint32_t n, uint32_t shift)
+{
+    return do_uqrshl_bhs(n, (int8_t)shift, 32, true, &env->QF);
+}
+
+uint64_t HELPER(mve_sshrl)(CPUState *env, uint64_t n, uint32_t shift)
+{
+    return do_sqrshl_d(n, -(int8_t)shift, false, NULL);
+}
+
+uint64_t HELPER(mve_ushll)(CPUState *env, uint64_t n, uint32_t shift)
+{
+    return do_uqrshl_d(n, (int8_t)shift, false, NULL);
+}
+
 uint64_t HELPER(mve_sqshll)(CPUState *env, uint64_t n, uint32_t shift)
 {
     return do_sqrshl_d(n, (int8_t)shift, false, &env->QF);
@@ -2144,6 +2666,92 @@ uint64_t HELPER(mve_sqshll)(CPUState *env, uint64_t n, uint32_t shift)
 uint64_t HELPER(mve_uqshll)(CPUState *env, uint64_t n, uint32_t shift)
 {
     return do_uqrshl_d(n, (int8_t)shift, false, &env->QF);
+}
+
+uint64_t HELPER(mve_sqrshrl)(CPUState *env, uint64_t n, uint32_t shift)
+{
+    return do_sqrshl_d(n, -(int8_t)shift, true, &env->QF);
+}
+
+uint64_t HELPER(mve_uqrshll)(CPUState *env, uint64_t n, uint32_t shift)
+{
+    return do_uqrshl_d(n, (int8_t)shift, true, &env->QF);
+}
+
+/* Operate on 64-bit values, but saturate at 48 bits */
+static inline int64_t do_sqrshl48_d(int64_t src, int64_t shift, bool round, uint32_t *sat)
+{
+    int64_t val, extval;
+
+    if(shift <= -48) {
+        /* Rounding the sign bit always produces 0. */
+        if(round) {
+            return 0;
+        }
+        return src >> 63;
+    } else if(shift < 0) {
+        if(round) {
+            src >>= -shift - 1;
+            val = (src >> 1) + (src & 1);
+        } else {
+            val = src >> -shift;
+        }
+        extval = sextract64(val, 0, 48);
+        if(!sat || val == extval) {
+            return extval;
+        }
+    } else if(shift < 48) {
+        extval = sextract64(src << shift, 0, 48);
+        if(!sat || src == (extval >> shift)) {
+            return extval;
+        }
+    } else if(!sat || src == 0) {
+        return 0;
+    }
+
+    *sat = 1;
+    return src >= 0 ? MAKE_64BIT_MASK(0, 47) : MAKE_64BIT_MASK(47, 17);
+}
+
+/* Operate on 64-bit values, but saturate at 48 bits */
+static inline uint64_t do_uqrshl48_d(uint64_t src, int64_t shift, bool round, uint32_t *sat)
+{
+    uint64_t val, extval;
+
+    if(shift <= -(48 + round)) {
+        return 0;
+    } else if(shift < 0) {
+        if(round) {
+            val = src >> (-shift - 1);
+            val = (val >> 1) + (val & 1);
+        } else {
+            val = src >> -shift;
+        }
+        extval = extract64(val, 0, 48);
+        if(!sat || val == extval) {
+            return extval;
+        }
+    } else if(shift < 48) {
+        extval = extract64(src << shift, 0, 48);
+        if(!sat || src == (extval >> shift)) {
+            return extval;
+        }
+    } else if(!sat || src == 0) {
+        return 0;
+    }
+
+    *sat = 1;
+    return MAKE_64BIT_MASK(0, 48);
+}
+
+uint64_t HELPER(mve_sqrshrl48)(CPUState *env, uint64_t n, uint32_t shift)
+{
+    return do_sqrshl48_d(n, -(int8_t)shift, true, &env->QF);
+}
+
+uint64_t HELPER(mve_uqrshll48)(CPUState *env, uint64_t n, uint32_t shift)
+{
+    return do_uqrshl48_d(n, (int8_t)shift, true, &env->QF);
 }
 
 #define DO_VFMA(OP, ESIZE, TYPE, CHS)                                            \
@@ -2223,8 +2831,397 @@ DO_2SHIFT_INSERT(vsliw, 4, DO_SHL, SHL_MASK)
 
 #undef SHR_MASK
 #undef SHL_MASK
-#undef DO_SHR
 #undef DO_SHL
 #undef DO_2SHIFT_INSERT
 
-#endif
+static int8_t do_vqdmlah_b(int8_t a, int8_t b, int8_t c, int round, bool *sat)
+{
+    int64_t r = (int64_t)a * b * 2 + ((int64_t)c << 8) + (round << 7);
+    return do_sat_bhs(r, INT16_MIN, INT16_MAX, sat) >> 8;
+}
+
+static int16_t do_vqdmlah_h(int16_t a, int16_t b, int16_t c, int round, bool *sat)
+{
+    int64_t r = (int64_t)a * b * 2 + ((int64_t)c << 16) + (round << 15);
+    return do_sat_bhs(r, INT32_MIN, INT32_MAX, sat) >> 16;
+}
+
+static int32_t do_vqdmlah_w(int32_t a, int32_t b, int32_t c, int round, bool *sat)
+{
+    /*
+     * Architecturally we should do the entire add, double, round
+     * and then check for saturation. We do three saturating adds,
+     * but we need to be careful about the order. If the first
+     * m1 + m2 saturates then it's impossible for the *2+rc to
+     * bring it back into the non-saturated range. However, if
+     * m1 + m2 is negative then it's possible that doing the doubling
+     * would take the intermediate result below INT64_MAX and the
+     * addition of the rounding constant then brings it back in range.
+     * So we add half the rounding constant and half the "c << esize"
+     * before doubling rather than adding the rounding constant after
+     * the doubling.
+     */
+    int64_t m1 = (int64_t)a * b;
+    int64_t m2 = (int64_t)c << 31;
+    int64_t r;
+    if(__builtin_add_overflow(m1, m2, &r) || __builtin_add_overflow(r, (round << 30), &r) || __builtin_add_overflow(r, r, &r)) {
+        *sat = true;
+        return r < 0 ? INT32_MAX : INT32_MIN;
+    }
+    return r >> 32;
+}
+
+#define DO_2OP_SAT_ACC_SCALAR(OP, ESIZE, TYPE, FN)                                         \
+    void HELPER(glue(mve_, OP))(CPUState * env, void *vd, void *vn, uint32_t rm)           \
+    {                                                                                      \
+        TYPE *d = vd, *n = vn;                                                             \
+        TYPE m = rm;                                                                       \
+        uint16_t mask = mve_element_mask(env);                                             \
+        unsigned int e;                                                                    \
+        bool qc = false;                                                                   \
+        for(e = 0; e < 16 / ESIZE; e++, mask >>= ESIZE) {                                  \
+            bool sat = false;                                                              \
+            mergemask(&d[H##ESIZE(e)], FN(d[H##ESIZE(e)], n[H##ESIZE(e)], m, &sat), mask); \
+            qc |= sat & mask & 1;                                                          \
+        }                                                                                  \
+        if(qc) {                                                                           \
+            env->vfp.qc = qc;                                                              \
+        }                                                                                  \
+        mve_advance_vpt(env);                                                              \
+    }
+
+#define DO_VQDMLAH_B(D, N, M, S)  do_vqdmlah_b(N, M, D, 0, S)
+#define DO_VQDMLAH_H(D, N, M, S)  do_vqdmlah_h(N, M, D, 0, S)
+#define DO_VQDMLAH_W(D, N, M, S)  do_vqdmlah_w(N, M, D, 0, S)
+#define DO_VQRDMLAH_B(D, N, M, S) do_vqdmlah_b(N, M, D, 1, S)
+#define DO_VQRDMLAH_H(D, N, M, S) do_vqdmlah_h(N, M, D, 1, S)
+#define DO_VQRDMLAH_W(D, N, M, S) do_vqdmlah_w(N, M, D, 1, S)
+
+DO_2OP_SAT_ACC_SCALAR(vqdmlahb, 1, int8_t, DO_VQDMLAH_B)
+DO_2OP_SAT_ACC_SCALAR(vqdmlahh, 2, int16_t, DO_VQDMLAH_H)
+DO_2OP_SAT_ACC_SCALAR(vqdmlahw, 4, int32_t, DO_VQDMLAH_W)
+DO_2OP_SAT_ACC_SCALAR(vqrdmlahb, 1, int8_t, DO_VQRDMLAH_B)
+DO_2OP_SAT_ACC_SCALAR(vqrdmlahh, 2, int16_t, DO_VQRDMLAH_H)
+DO_2OP_SAT_ACC_SCALAR(vqrdmlahw, 4, int32_t, DO_VQRDMLAH_W)
+
+#define DO_VQDMLASH_B(D, N, M, S)  do_vqdmlah_b(N, D, M, 0, S)
+#define DO_VQDMLASH_H(D, N, M, S)  do_vqdmlah_h(N, D, M, 0, S)
+#define DO_VQDMLASH_W(D, N, M, S)  do_vqdmlah_w(N, D, M, 0, S)
+#define DO_VQRDMLASH_B(D, N, M, S) do_vqdmlah_b(N, D, M, 1, S)
+#define DO_VQRDMLASH_H(D, N, M, S) do_vqdmlah_h(N, D, M, 1, S)
+#define DO_VQRDMLASH_W(D, N, M, S) do_vqdmlah_w(N, D, M, 1, S)
+
+DO_2OP_SAT_ACC_SCALAR(vqdmlashb, 1, int8_t, DO_VQDMLASH_B)
+DO_2OP_SAT_ACC_SCALAR(vqdmlashh, 2, int16_t, DO_VQDMLASH_H)
+DO_2OP_SAT_ACC_SCALAR(vqdmlashw, 4, int32_t, DO_VQDMLASH_W)
+DO_2OP_SAT_ACC_SCALAR(vqrdmlashb, 1, int8_t, DO_VQRDMLASH_B)
+DO_2OP_SAT_ACC_SCALAR(vqrdmlashh, 2, int16_t, DO_VQRDMLASH_H)
+DO_2OP_SAT_ACC_SCALAR(vqrdmlashw, 4, int32_t, DO_VQRDMLASH_W)
+/* We know here TYPE is unsigned so always the same as the offset type */
+#define DO_VSTR_SG(OP, STTYPE, ESIZE, TYPE, ADDRFN, WB)                                    \
+    void HELPER(mve_##OP)(CPUState * env, void *vd, void *vm, uint32_t base)               \
+    {                                                                                      \
+        TYPE *d = vd;                                                                      \
+        TYPE *m = vm;                                                                      \
+        uint16_t mask = mve_element_mask(env);                                             \
+        uint16_t eci_mask = mve_eci_mask(env);                                             \
+        unsigned int e;                                                                    \
+        uint32_t addr;                                                                     \
+        for(e = 0; e < 16 / ESIZE; e++, mask >>= ESIZE, eci_mask >>= ESIZE) {              \
+            if(!(eci_mask & 1)) {                                                          \
+                continue;                                                                  \
+            }                                                                              \
+            addr = ADDRFN(base, m[H##ESIZE(e)]);                                           \
+            if(mask & 1) {                                                                 \
+                __inner_##STTYPE##_mmu(addr, d[H##ESIZE(e)], cpu_mmu_index(env), GETPC()); \
+            }                                                                              \
+            if(WB) {                                                                       \
+                m[H##ESIZE(e)] = addr;                                                     \
+            }                                                                              \
+        }                                                                                  \
+        mve_advance_vpt(env);                                                              \
+    }
+
+#define DO_VSTR64_SG(OP, ADDRFN, WB)                                          \
+    void HELPER(mve_##OP)(CPUState * env, void *vd, void *vm, uint32_t base)  \
+    {                                                                         \
+        uint32_t *d = vd;                                                     \
+        uint32_t *m = vm;                                                     \
+        uint16_t mask = mve_element_mask(env);                                \
+        uint16_t eci_mask = mve_eci_mask(env);                                \
+        unsigned int e;                                                       \
+        uint32_t addr;                                                        \
+        for(e = 0; e < 16 / 4; e++, mask >>= 4, eci_mask >>= 4) {             \
+            if(!(eci_mask & 1)) {                                             \
+                continue;                                                     \
+            }                                                                 \
+            addr = ADDRFN(base, m[H4(e & ~1)]);                               \
+            addr += 4 * (e & 1);                                              \
+            if(mask & 1) {                                                    \
+                __inner_stq_mmu(addr, d[H4(e)], cpu_mmu_index(env), GETPC()); \
+            }                                                                 \
+            if(WB && (e & 1)) {                                               \
+                m[H4(e & ~1)] = addr - 4;                                     \
+            }                                                                 \
+        }                                                                     \
+        mve_advance_vpt(env);                                                 \
+    }
+
+#define ADDR_ADD(BASE, OFFSET)     ((BASE) + (OFFSET))
+#define ADDR_ADD_OSH(BASE, OFFSET) ((BASE) + ((OFFSET) << 1))
+#define ADDR_ADD_OSW(BASE, OFFSET) ((BASE) + ((OFFSET) << 2))
+#define ADDR_ADD_OSD(BASE, OFFSET) ((BASE) + ((OFFSET) << 3))
+
+DO_VSTR_SG(vstrb_sg_ub, stb, 1, uint8_t, ADDR_ADD, false)
+DO_VSTR_SG(vstrb_sg_uh, stb, 2, uint16_t, ADDR_ADD, false)
+DO_VSTR_SG(vstrb_sg_uw, stb, 4, uint32_t, ADDR_ADD, false)
+DO_VSTR_SG(vstrh_sg_uh, stw, 2, uint16_t, ADDR_ADD, false)
+DO_VSTR_SG(vstrh_sg_uw, stw, 4, uint32_t, ADDR_ADD, false)
+DO_VSTR_SG(vstrw_sg_uw, stl, 4, uint32_t, ADDR_ADD, false)
+DO_VSTR64_SG(vstrd_sg_ud, ADDR_ADD, false)
+
+DO_VSTR_SG(vstrh_sg_os_uh, stw, 2, uint16_t, ADDR_ADD_OSH, false)
+DO_VSTR_SG(vstrh_sg_os_uw, stw, 4, uint32_t, ADDR_ADD_OSH, false)
+DO_VSTR_SG(vstrw_sg_os_uw, stl, 4, uint32_t, ADDR_ADD_OSW, false)
+DO_VSTR64_SG(vstrd_sg_os_ud, ADDR_ADD_OSD, false)
+
+DO_VSTR_SG(vstrw_sg_wb_uw, stl, 4, uint32_t, ADDR_ADD, true)
+DO_VSTR64_SG(vstrd_sg_wb_ud, ADDR_ADD, true)
+
+#define DO_VLDR_SG(OP, MTYPE, LDTYPE, ESIZE, TYPE, OFFTYPE, ADDRFN, WB)                                                   \
+    void HELPER(mve_##OP)(CPUState * env, void *vd, void *vm, uint32_t base)                                              \
+    {                                                                                                                     \
+        TYPE *d = vd;                                                                                                     \
+        OFFTYPE *m = vm;                                                                                                  \
+        uint16_t mask = mve_element_mask(env);                                                                            \
+        uint16_t eci_mask = mve_eci_mask(env);                                                                            \
+        unsigned int e;                                                                                                   \
+        uint32_t addr;                                                                                                    \
+        for(e = 0; e < 16 / ESIZE; e++, mask >>= ESIZE, eci_mask >>= ESIZE) {                                             \
+            if(!(eci_mask & 1)) {                                                                                         \
+                continue;                                                                                                 \
+            }                                                                                                             \
+            addr = ADDRFN(base, m[H##ESIZE(e)]);                                                                          \
+            d[H##ESIZE(e)] = (mask & 1) ? (MTYPE)__inner_##LDTYPE##_err_mmu(addr, cpu_mmu_index(env), NULL, GETPC()) : 0; \
+            if(WB) {                                                                                                      \
+                m[H##ESIZE(e)] = addr;                                                                                    \
+            }                                                                                                             \
+        }                                                                                                                 \
+        mve_advance_vpt(env);                                                                                             \
+    }
+
+/*
+ * 64-bit accesses are slightly different: they are done as two 32-bit
+ * accesses, controlled by the predicate mask for the relevant beat,
+ * and with a single 32-bit offset in the first of the two Qm elements.
+ * Address writeback happens on the odd beats and updates the address
+ * stored in the even-beat element.
+ */
+#define DO_VLDR64_SG(OP, ADDRFN, WB)                                                                  \
+    void HELPER(mve_##OP)(CPUState * env, void *vd, void *vm, uint32_t base)                          \
+    {                                                                                                 \
+        uint32_t *d = vd;                                                                             \
+        uint32_t *m = vm;                                                                             \
+        uint16_t mask = mve_element_mask(env);                                                        \
+        uint16_t eci_mask = mve_eci_mask(env);                                                        \
+        unsigned int e;                                                                               \
+        uint32_t addr;                                                                                \
+        for(e = 0; e < 16 / 4; e++, mask >>= 4, eci_mask >>= 4) {                                     \
+            if(!(eci_mask & 1)) {                                                                     \
+                continue;                                                                             \
+            }                                                                                         \
+            addr = ADDRFN(base, m[H4(e & ~1)]);                                                       \
+            addr += 4 * (e & 1);                                                                      \
+            d[H4(e)] = (mask & 1) ? __inner_ldl_err_mmu(addr, cpu_mmu_index(env), NULL, GETPC()) : 0; \
+            if(WB && (e & 1)) {                                                                       \
+                m[H4(e & ~1)] = addr - 4;                                                             \
+            }                                                                                         \
+        }                                                                                             \
+        mve_advance_vpt(env);                                                                         \
+    }
+
+DO_VLDR_SG(vldrb_sg_sh, int8_t, ldb, 2, int16_t, uint16_t, ADDR_ADD, false)
+DO_VLDR_SG(vldrb_sg_sw, int8_t, ldb, 4, int32_t, uint32_t, ADDR_ADD, false)
+DO_VLDR_SG(vldrh_sg_sw, int16_t, ldw, 4, int32_t, uint32_t, ADDR_ADD, false)
+
+DO_VLDR_SG(vldrb_sg_ub, uint8_t, ldb, 1, uint8_t, uint8_t, ADDR_ADD, false)
+DO_VLDR_SG(vldrb_sg_uh, uint8_t, ldb, 2, uint16_t, uint16_t, ADDR_ADD, false)
+DO_VLDR_SG(vldrb_sg_uw, uint8_t, ldb, 4, uint32_t, uint32_t, ADDR_ADD, false)
+DO_VLDR_SG(vldrh_sg_uh, uint16_t, ldw, 2, uint16_t, uint16_t, ADDR_ADD, false)
+DO_VLDR_SG(vldrh_sg_uw, uint16_t, ldw, 4, uint32_t, uint32_t, ADDR_ADD, false)
+DO_VLDR_SG(vldrw_sg_uw, uint32_t, ldl, 4, uint32_t, uint32_t, ADDR_ADD, false)
+DO_VLDR64_SG(vldrd_sg_ud, ADDR_ADD, false)
+
+DO_VLDR_SG(vldrh_sg_os_sw, int16_t, ldw, 4, int32_t, uint32_t, ADDR_ADD_OSH, false)
+DO_VLDR_SG(vldrh_sg_os_uh, uint16_t, ldw, 2, uint16_t, uint16_t, ADDR_ADD_OSH, false)
+DO_VLDR_SG(vldrh_sg_os_uw, uint16_t, ldw, 4, uint32_t, uint32_t, ADDR_ADD_OSH, false)
+DO_VLDR_SG(vldrw_sg_os_uw, uint32_t, ldl, 4, uint32_t, uint32_t, ADDR_ADD_OSW, false)
+DO_VLDR64_SG(vldrd_sg_os_ud, ADDR_ADD_OSD, false)
+
+DO_VLDR_SG(vldrw_sg_wb_uw, uint32_t, ldl, 4, uint32_t, uint32_t, ADDR_ADD, true)
+DO_VLDR64_SG(vldrd_sg_wb_ud, ADDR_ADD, true)
+
+/* Saturating narrowing right shifts */
+#define DO_VSHRN_SAT(OP, TOP, ESIZE, TYPE, LESIZE, LTYPE, FN)                       \
+    void HELPER(glue(mve_, OP))(CPUState * env, void *vd, void *vm, uint32_t shift) \
+    {                                                                               \
+        LTYPE *m = vm;                                                              \
+        TYPE *d = vd;                                                               \
+        uint16_t mask = mve_element_mask(env);                                      \
+        bool qc = false;                                                            \
+        unsigned int le;                                                            \
+        mask >>= ESIZE * TOP;                                                       \
+        for(le = 0; le < 16 / LESIZE; le++, mask >>= LESIZE) {                      \
+            bool sat = false;                                                       \
+            TYPE r = FN(m[H##LESIZE(le)], shift, &sat);                             \
+            mergemask(&d[H##ESIZE(le * 2 + TOP)], r, mask);                         \
+            qc |= sat & mask & 1;                                                   \
+        }                                                                           \
+        if(qc) {                                                                    \
+            env->vfp.qc = qc;                                                       \
+        }                                                                           \
+        mve_advance_vpt(env);                                                       \
+    }
+
+#define DO_VSHRN_SAT_UB(BOP, TOP, FN)                     \
+    DO_VSHRN_SAT(BOP, false, 1, uint8_t, 2, uint16_t, FN) \
+    DO_VSHRN_SAT(TOP, true, 1, uint8_t, 2, uint16_t, FN)
+
+#define DO_VSHRN_SAT_UH(BOP, TOP, FN)                      \
+    DO_VSHRN_SAT(BOP, false, 2, uint16_t, 4, uint32_t, FN) \
+    DO_VSHRN_SAT(TOP, true, 2, uint16_t, 4, uint32_t, FN)
+
+#define DO_VSHRN_SAT_SB(BOP, TOP, FN)                   \
+    DO_VSHRN_SAT(BOP, false, 1, int8_t, 2, int16_t, FN) \
+    DO_VSHRN_SAT(TOP, true, 1, int8_t, 2, int16_t, FN)
+
+#define DO_VSHRN_SAT_SH(BOP, TOP, FN)                    \
+    DO_VSHRN_SAT(BOP, false, 2, int16_t, 4, int32_t, FN) \
+    DO_VSHRN_SAT(TOP, true, 2, int16_t, 4, int32_t, FN)
+
+#define DO_RSHRN_SB(N, M, SATP) do_sat_bhs(do_srshr(N, M), INT8_MIN, INT8_MAX, SATP)
+#define DO_RSHRN_UB(N, M, SATP) do_sat_bhs(do_urshr(N, M), 0, UINT8_MAX, SATP)
+
+#define DO_RSHRN_SH(N, M, SATP) do_sat_bhs(do_srshr(N, M), INT16_MIN, INT16_MAX, SATP)
+#define DO_RSHRN_UH(N, M, SATP) do_sat_bhs(do_urshr(N, M), 0, UINT16_MAX, SATP)
+
+DO_VSHRN_SAT_SB(vqrshrnb_sb, vqrshrnt_sb, DO_RSHRN_SB)
+DO_VSHRN_SAT_SH(vqrshrnb_sh, vqrshrnt_sh, DO_RSHRN_SH)
+DO_VSHRN_SAT_UB(vqrshrnb_ub, vqrshrnt_ub, DO_RSHRN_UB)
+DO_VSHRN_SAT_UH(vqrshrnb_uh, vqrshrnt_uh, DO_RSHRN_UH)
+
+#define DO_RSHRUN_B(N, M, SATP) do_sat_bhs(do_srshr(N, M), 0, UINT8_MAX, SATP)
+
+#define DO_RSHRUN_H(N, M, SATP) do_sat_bhs(do_srshr(N, M), 0, UINT16_MAX, SATP)
+
+DO_VSHRN_SAT_SB(vqrshrunbb, vqrshruntb, DO_RSHRUN_B)
+DO_VSHRN_SAT_SH(vqrshrunbh, vqrshrunth, DO_RSHRUN_H)
+
+#define DO_SHRN_SB(N, M, SATP) do_sat_bhs((int64_t)(N) >> (M), INT8_MIN, INT8_MAX, SATP)
+
+#define DO_SHRN_UB(N, M, SATP) do_sat_bhs((uint64_t)(N) >> (M), 0, UINT8_MAX, SATP)
+
+#define DO_SHRN_SH(N, M, SATP) do_sat_bhs((int64_t)(N) >> (M), INT16_MIN, INT16_MAX, SATP)
+
+#define DO_SHRN_UH(N, M, SATP) do_sat_bhs((uint64_t)(N) >> (M), 0, UINT16_MAX, SATP)
+
+DO_VSHRN_SAT_SB(vqshrnb_sb, vqshrnt_sb, DO_SHRN_SB)
+DO_VSHRN_SAT_SH(vqshrnb_sh, vqshrnt_sh, DO_SHRN_SH)
+DO_VSHRN_SAT_UB(vqshrnb_ub, vqshrnt_ub, DO_SHRN_UB)
+DO_VSHRN_SAT_UH(vqshrnb_uh, vqshrnt_uh, DO_SHRN_UH)
+
+#define DO_SHRUN_B(N, M, SATP) do_sat_bhs((int64_t)(N) >> (M), 0, UINT8_MAX, SATP)
+
+#define DO_SHRUN_H(N, M, SATP) do_sat_bhs((int64_t)(N) >> (M), 0, UINT16_MAX, SATP)
+
+DO_VSHRN_SAT_SB(vqshrunbb, vqshruntb, DO_SHRUN_B)
+DO_VSHRN_SAT_SH(vqshrunbh, vqshrunth, DO_SHRUN_H)
+
+#undef DO_SHRUN_H
+#undef DO_SHRUN_B
+#undef DO_SHRN_UH
+#undef DO_SHRN_UB
+#undef DO_SHRN_SH
+#undef DO_SHRN_SB
+#undef DO_RSHRUN_H
+#undef DO_RSHRUN_B
+#undef DO_RSHRN_UH
+#undef DO_RSHRN_UB
+#undef DO_RSHRN_SH
+#undef DO_RSHRN_SB
+#undef DO_VSHRN_SAT_SH
+#undef DO_VSHRN_SAT_SB
+#undef DO_VSHRN_SAT_UH
+#undef DO_VSHRN_SAT_UB
+#undef DO_VSHRN_SAT
+
+uint32_t HELPER(mve_vshlc)(CPUState *env, void *vd, uint32_t rdm, uint32_t shift)
+{
+    uint32_t *d = vd;
+    uint16_t mask = mve_element_mask(env);
+    unsigned int e;
+    uint32_t r;
+
+    /*
+     * For each 32-bit element, we shift it left, bringing in the
+     * low 'shift' bits of rdm at the bottom. Bits shifted out at
+     * the top become the new rdm, if the predicate mask permits.
+     * The final rdm value is returned to update the register.
+     * shift == 0 here means "shift by 32 bits".
+     */
+    if(shift == 0) {
+        for(e = 0; e < 16 / 4; e++, mask >>= 4) {
+            r = rdm;
+            if(mask & 1) {
+                rdm = d[H4(e)];
+            }
+            mergemask(&d[H4(e)], r, mask);
+        }
+    } else {
+        uint32_t shiftmask = MAKE_64BIT_MASK(0, shift);
+
+        for(e = 0; e < 16 / 4; e++, mask >>= 4) {
+            r = (d[H4(e)] << shift) | (rdm & shiftmask);
+            if(mask & 1) {
+                rdm = d[H4(e)] >> (32 - shift);
+            }
+            mergemask(&d[H4(e)], r, mask);
+        }
+    }
+    mve_advance_vpt(env);
+    return rdm;
+}
+
+/*
+ * Narrowing right shifts, taking a double sized input, shifting it
+ * and putting the result in either the top or bottom half of the output.
+ * ESIZE, TYPE are the output, and LESIZE, LTYPE the input.
+ */
+#define DO_VSHRN(OP, TOP, ESIZE, TYPE, LESIZE, LTYPE, FN)                           \
+    void HELPER(glue(mve_, OP))(CPUState * env, void *vd, void *vm, uint32_t shift) \
+    {                                                                               \
+        LTYPE *m = vm;                                                              \
+        TYPE *d = vd;                                                               \
+        uint16_t mask = mve_element_mask(env);                                      \
+        unsigned le;                                                                \
+        for(le = 0; le < 16 / LESIZE; le++, mask >>= LESIZE) {                      \
+            TYPE r = FN(m[H##LESIZE(le)], shift);                                   \
+            mergemask(&d[H##ESIZE(le * 2 + TOP)], r, mask);                         \
+        }                                                                           \
+        mve_advance_vpt(env);                                                       \
+    }
+
+#define DO_VSHRN_ALL(OP, FN)                              \
+    DO_VSHRN(OP##bb, false, 1, uint8_t, 2, uint16_t, FN)  \
+    DO_VSHRN(OP##bh, false, 2, uint16_t, 4, uint32_t, FN) \
+    DO_VSHRN(OP##tb, true, 1, uint8_t, 2, uint16_t, FN)   \
+    DO_VSHRN(OP##th, true, 2, uint16_t, 4, uint32_t, FN)
+
+DO_VSHRN_ALL(vshrn, DO_SHR)
+DO_VSHRN_ALL(vrshrn, do_urshr)
+
+#undef DO_VSHRN_ALL
+#undef DO_VSHRN
+#undef DO_SHR
+
+#endif /* TARGET_PROTO_ARM_M */

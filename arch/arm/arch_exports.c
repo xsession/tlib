@@ -113,12 +113,12 @@ void tlib_set_sev_on_pending(int32_t value)
 
 EXC_VOID_1(tlib_set_sev_on_pending, int32_t, value)
 
-void tlib_set_event_flag(int value)
+void tlib_set_event_flag(void)
 {
-    cpu->sev_pending = !!value;
+    cpu->event_register = 1;
 }
 
-EXC_VOID_1(tlib_set_event_flag, int, value)
+EXC_VOID_0(tlib_set_event_flag)
 
 void tlib_set_thumb(int value)
 {
@@ -250,6 +250,20 @@ uint32_t tlib_get_interrupt_vector_base(bool secure)
 
 EXC_INT_1(uint32_t, tlib_get_interrupt_vector_base, bool, secure)
 
+uint32_t tlib_get_ccr(bool secure)
+{
+    return ccr_read(env, secure);
+}
+
+EXC_INT_1(uint32_t, tlib_get_ccr, bool, secure)
+
+void tlib_set_ccr(uint32_t value, bool secure)
+{
+    ccr_write(env, value, secure);
+}
+
+EXC_VOID_2(tlib_set_ccr, uint32_t, value, bool, secure)
+
 uint32_t tlib_get_xpsr()
 {
     return xpsr_read(cpu);
@@ -257,9 +271,20 @@ uint32_t tlib_get_xpsr()
 
 EXC_INT_0(uint32_t, tlib_get_xpsr)
 
+void tlib_do_lazy_floating_point_state_preservation(bool createContext)
+{
+
+    fp_lsp_save_to_stack(env, NULL);
+    if(createContext) {
+        fp_lsp_create_context(env);
+    }
+}
+
+EXC_VOID_1(tlib_do_lazy_floating_point_state_preservation, bool, createContext)
+
 uint32_t tlib_get_fault_status(bool secure)
 {
-    return cpu->v7m.fault_status[secure];
+    return (cpu->v7m.fault_status[secure] & ~BUS_FAULT_STATUS_MASK) | cpu->v7m.bus_fault_status;
 }
 
 EXC_INT_1(uint32_t, tlib_get_fault_status, bool, secure)
@@ -280,10 +305,25 @@ EXC_INT_1(uint32_t, tlib_get_faultmask, bool, secure)
 
 void tlib_set_fault_status(uint32_t value, bool secure)
 {
-    cpu->v7m.fault_status[secure] = value;
+    cpu->v7m.fault_status[secure] = value & ~BUS_FAULT_STATUS_MASK;
+    cpu->v7m.bus_fault_status = value & BUS_FAULT_STATUS_MASK;
 }
 
 EXC_VOID_2(tlib_set_fault_status, uint32_t, value, bool, secure)
+
+uint32_t tlib_is_locked_up()
+{
+    return cpu->v7m.locked_up;
+}
+
+EXC_INT_0(uint32_t, tlib_is_locked_up)
+
+void tlib_enter_reset_lockup()
+{
+    v7m_enter_reset_lockup(cpu);
+}
+
+EXC_VOID_0(tlib_enter_reset_lockup)
 
 uint32_t tlib_get_memory_fault_address(bool secure)
 {
@@ -315,20 +355,38 @@ EXC_VOID_1(tlib_set_secure_fault_status, uint32_t, value)
 
 uint32_t tlib_is_mpu_enabled()
 {
-    return cpu->cp15.c1_sys & 0x1;
+    return MPU_ENABLED(cpu->cp15.c1_sys);
 }
 
 EXC_INT_0(uint32_t, tlib_is_mpu_enabled)
 
+uint32_t tlib_is_privdefena_enabled()
+{
+    return MPU_PRIVDEFENA(cpu->cp15.c1_sys);
+}
+
+EXC_INT_0(uint32_t, tlib_is_privdefena_enabled)
+
 void tlib_enable_mpu(int32_t enabled)
 {
-    if(!!enabled != (cpu->cp15.c1_sys & 1)) {
-        cpu->cp15.c1_sys ^= 1;
+    if(!!enabled != MPU_ENABLED(cpu->cp15.c1_sys)) {
+        cpu->cp15.c1_sys ^= MPU_ENABLE_MASK;
         tlb_flush(cpu, 1, false);
     }
 }
 
 EXC_VOID_1(tlib_enable_mpu, int32_t, enabled)
+
+void tlib_set_privdefena(int32_t enabled)
+{
+    bool setting_changed = !!enabled != MPU_PRIVDEFENA(cpu->cp15.c1_sys);
+    if(setting_changed) {
+        cpu->cp15.c1_sys ^= MPU_PRIVDEFENA_MASK;
+        tlb_flush(cpu, 1, false);
+    }
+}
+
+EXC_VOID_1(tlib_set_privdefena, int32_t, enabled)
 
 void tlib_set_mpu_region_number(uint32_t value)
 {
@@ -662,6 +720,20 @@ uint32_t tlib_get_idau_region_limit_address_register(uint32_t index)
 
 EXC_INT_1(uint32_t, tlib_get_idau_region_limit_address_register, uint32_t, index)
 
+bool tlib_get_process_sp()
+{
+    return env->v7m.process_sp;
+}
+
+EXC_INT_0(bool, tlib_get_process_sp)
+
+void tlib_set_process_sp(bool use_process_sp)
+{
+    switch_v7m_sp(env, use_process_sp);
+}
+
+EXC_VOID_1(tlib_set_process_sp, bool, use_process_sp)
+
 bool tlib_try_add_implementation_defined_exemption_region(uint32_t start, uint32_t end)
 {
     if(cpu->impl_def_attr_exemptions.count + 1 >= MAX_IMPL_DEF_ATTRIBUTION_EXEMPTIONS) {
@@ -743,11 +815,25 @@ void tlib_set_fpu_interrupt_number(int32_t irq_number)
 
 EXC_VOID_1(tlib_set_fpu_interrupt_number, int32_t, irq_number)
 
-uint32_t tlib_is_v8()
+uint32_t tlib_get_architecture_version()
 {
-    return arm_feature(env, ARM_FEATURE_V8);
+    if(arm_feature(env, ARM_FEATURE_V8)) {
+        return 8;
+    } else if(arm_feature(env, ARM_FEATURE_V7)) {
+        return 7;
+    } else if(arm_feature(env, ARM_FEATURE_V6)) {
+        return 6;
+    } else if(arm_feature(env, ARM_FEATURE_V5)) {
+        return 5;
+    } else if(arm_feature(env, ARM_FEATURE_V4T)) {
+        return 4;
+    } else {
+        tlib_printf(LOG_LEVEL_WARNING,
+                    "Getting architecture version below ARMv4T, returning 3, but the version might be different than that");
+        return 3;
+    }
 }
-EXC_INT_0(uint32_t, tlib_is_v8)
+EXC_INT_0(uint32_t, tlib_get_architecture_version)
 
 /* PMSAv8 */
 

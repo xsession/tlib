@@ -40,12 +40,81 @@ uint64_t *get_reg_pointer_64(int reg)
 CPU_REGISTER_ACCESSOR(64)
 #endif
 #if defined(TARGET_ARM32) || defined(TARGET_ARM64)
+#ifdef TARGET_PROTO_ARM_M
+void warn_about_fp_lsp(const char *reg_name, int reg_number)
+{
+    if(need_fp_lazy_state_preservation(env)) {
+        tlib_printf(LOG_LEVEL_WARNING,
+                    "Writing to %s%d register when lazy state preservation flag is set; register might be overwritten on the "
+                    "execution of the next floating point instruction",
+                    reg_name, reg_number);
+    }
+}
+
+void warn_about_fp_context(const char *reg_name)
+{
+    if(need_fp_context(env) || need_fp_lazy_state_preservation(env)) {
+        tlib_printf(LOG_LEVEL_WARNING,
+                    "Writing to %s register without floating point context; register might be reset on the execution of the next "
+                    "floating point instruction",
+                    reg_name);
+    }
+}
+#endif
+
 uint32_t *get_reg_pointer_32_with_security(int reg, bool is_secure);
 
 uint32_t *get_reg_pointer_32(int reg)
 {
     return get_reg_pointer_32_with_security(reg, cpu->secure);
 }
+
+#if defined(TARGET_ARM32) && defined(TARGET_PROTO_ARM_M)
+
+static bool is_trustzone_sp(int reg_number)
+{
+    return reg_number >= MSPS_32 && reg_number <= PSPNS_32;
+}
+
+static uint32_t *sp_resolver(int reg)
+{
+    bool in_secure_state = cpu->secure;
+
+    switch(reg) {
+        case MSPS_32:
+            if(in_secure_state) {
+                return pointer_msp(env);
+            } else {
+                return &(cpu->v7m.other_ss_msp);
+            }
+
+        case PSPS_32:
+            if(in_secure_state) {
+                return pointer_psp(env);
+            } else {
+                return &(cpu->v7m.other_ss_psp);
+            }
+
+        case MSPNS_32:
+            if(in_secure_state) {
+                return &(cpu->v7m.other_ss_msp);
+            } else {
+                return pointer_msp(env);
+            }
+
+        case PSPNS_32:
+            if(in_secure_state) {
+                return &(cpu->v7m.other_ss_psp);
+            } else {
+                return pointer_psp(env);
+            }
+
+        default:
+            tlib_abortf("Attempted to access an undefined SP register number %d detected", reg);
+            __builtin_unreachable();
+    }
+}
+#endif
 
 uint32_t *get_reg_pointer_32_with_security(int reg, bool is_secure)
 {
@@ -54,31 +123,6 @@ uint32_t *get_reg_pointer_32_with_security(int reg, bool is_secure)
             return &(cpu->regs[reg]);
         case CPSR_32:
             return &(cpu->uncached_cpsr);
-#if defined(TARGET_ARM32) && defined(TARGET_PROTO_ARM_M)
-        case Control_32:
-            return &(cpu->v7m.control[is_secure]);
-        case BasePri_32:
-            return &(cpu->v7m.basepri[is_secure]);
-        case VecBase_32:
-            return &(cpu->v7m.vecbase[is_secure]);
-        case CurrentSP_32:
-            return &(cpu->v7m.process_sp);
-        case OtherSP_32:
-            return &(cpu->v7m.other_sp);
-        case FPCAR_32:
-            return &(cpu->v7m.fpcar[is_secure]);
-        case FPDSCR_32:
-            return &(cpu->v7m.fpdscr[is_secure]);
-        case CPACR_32:
-            return &(cpu->v7m.cpacr[is_secure]);
-        case PRIMASK_32:
-            return &(cpu->v7m.primask[is_secure]);
-        case FAULTMASK_32:
-            return &(cpu->v7m.faultmask[is_secure]);
-        case FPSCR_32:
-            return &(cpu->vfp.xregs[ARM_VFP_FPSCR]);
-        case VPR_32:
-            return &(cpu->v7m.vpr);
         case S_0_32 ... S_31_32: {
             int tmp_reg = reg - S_0_32;
             CPU_DoubleU *d_reg_ref = (CPU_DoubleU *)&(cpu->vfp.regs[tmp_reg >> 1]);  //  S0...S31 are contained within D0...D15
@@ -89,6 +133,39 @@ uint32_t *get_reg_pointer_32_with_security(int reg, bool is_secure)
                 return &(d_reg_ref->l.lower);
             }
         }
+        case FPSCR_32:
+            return &(cpu->vfp.xregs[ARM_VFP_FPSCR]);
+#if defined(TARGET_ARM32) && defined(TARGET_PROTO_ARM_M)
+        case Control_32:
+            return &(cpu->v7m.control[is_secure]);
+        case BasePri_32:
+            return &(cpu->v7m.basepri[is_secure]);
+        case VecBase_32:
+            return &(cpu->v7m.vecbase[is_secure]);
+        case OtherSP_32:
+            return &(cpu->v7m.other_sp);
+        case FPCAR_32:
+            return &(cpu->v7m.fpcar[is_secure]);
+        case FPDSCR_32:
+            return &(cpu->v7m.fpdscr[is_secure]);
+        case CPACR_32:
+            return &(cpu->v7m.cpacr[is_secure]);
+        case NSACR_32:
+            return &(cpu->v7m.nsacr);
+        case PRIMASK_32:
+            return &(cpu->v7m.primask[is_secure]);
+        case FAULTMASK_32:
+            return &(cpu->v7m.faultmask[is_secure]);
+        case VPR_32:
+            return &(cpu->v7m.vpr);
+        case MSPCURR_32:
+            return pointer_msp(env);
+        case PSPCURR_32:
+            return pointer_psp(env);
+        //  For the following is_secure doesn't influence which register state we'll access as the target security state is
+        //  already encoded in the register name itself.
+        case MSPS_32 ... PSPNS_32:
+            return sp_resolver(reg);
 
 #endif
         default:
@@ -114,6 +191,12 @@ uint32_t tlib_get_register_value_32_with_security(int reg_number, bool is_secure
     } else if(reg_number == FPSCR_32) {
         return vfp_get_fpscr(cpu);
     }
+
+    if(is_trustzone_sp(reg_number) && !cpu->v7m.has_trustzone) {
+        tlib_printf(LOG_LEVEL_ERROR, "Tried to read from TrustZone SP register (reg_number: %d) in CPU without TrustZone enabled",
+                    reg_number);
+        return 0;
+    }
 #endif
 
     uint32_t *ptr = get_reg_pointer_32_with_security(reg_number, is_secure);
@@ -123,15 +206,11 @@ uint32_t tlib_get_register_value_32_with_security(int reg_number, bool is_secure
 
 #if defined(TARGET_ARM32) && defined(TARGET_PROTO_ARM_M)
     /* CONTROL is a special case, since in TrustZone we hold the Non-banked bits
-     * in the Non-secure bank. So we need to remember to OR the values to get
-     * the real contents of the register (or clear SFPA if in Non-secure mode) */
+     * in the common (Secure) bank. So we need to remember to OR the values to get
+     * the real contents of the register (with SFPA only accessible from Secure state) */
     if(reg_number == Control_32) {
-        if(env->secure) {
-            const uint32_t unbanked_bits = ARM_CONTROL_FPCA_MASK | ARM_CONTROL_SFPA_MASK;
-            return (*ptr) | (env->v7m.control[M_REG_NS] & unbanked_bits);
-        } else {
-            return (*ptr) & ~ARM_CONTROL_SFPA_MASK;
-        }
+        const uint32_t unbanked_bits = ARM_CONTROL_FPCA_MASK | (is_secure << ARM_CONTROL_SFPA);
+        return (*ptr) | (env->v7m.control[M_REG_COMMON] & unbanked_bits);
     }
 #endif
 
@@ -167,16 +246,32 @@ void tlib_set_register_value_32_with_security(int reg_number, uint32_t value, bo
 #ifdef TARGET_PROTO_ARM_M
     else if(reg_number == FPCCR_32) {
         return fpccr_write(env, value, is_secure);
+    } else if(reg_number == BasePri_32) {
+        cpu->v7m.basepri[is_secure] = value & 0xff;
+        tlib_nvic_write_basepri(value & 0xff, is_secure);
+        return;
     } else if(reg_number == PRIMASK_32) {
-        cpu->v7m.primask[is_secure] &= !PRIMASK_EN;
         //  PRIMASK: b0: IRQ mask enabled/disabled, b1-b31: reserved.
-        if(value == 1) {
-            cpu->v7m.primask[is_secure] |= PRIMASK_EN;
-            tlib_nvic_find_pending_irq();
-        }
+        cpu->v7m.primask[is_secure] = value & PRIMASK_EN;
+        tlib_nvic_find_pending_irq();
+        return;
+    } else if(reg_number == FAULTMASK_32) {
+        cpu->v7m.faultmask[is_secure] = value & 1;
+        tlib_nvic_find_pending_irq();
         return;
     } else if(reg_number == FPSCR_32) {
+        warn_about_fp_context("FPSCR");
         vfp_set_fpscr(cpu, value);
+    } else if(reg_number == VPR_32) {
+        warn_about_fp_context("VPR");
+    } else if(S_0_32 <= reg_number && reg_number <= S_31_32) {
+        warn_about_fp_lsp("S", reg_number - S_0_32);
+    }
+
+    if(is_trustzone_sp(reg_number) && !cpu->v7m.has_trustzone) {
+        tlib_printf(LOG_LEVEL_ERROR, "Tried to write to TrustZone SP register (reg_number: %d) in CPU without TrustZone enabled",
+                    reg_number);
+        return;
     }
 #endif
 
@@ -187,14 +282,19 @@ void tlib_set_register_value_32_with_security(int reg_number, uint32_t value, bo
 
 #if defined(TARGET_ARM32) && defined(TARGET_PROTO_ARM_M)
     if(reg_number == Control_32) {
-        if(is_secure) {
-            /* Non-banked bits are always stored in Non-secure CONTROL */
-            uint32_t *control_ns = get_reg_pointer_32_with_security(Control_32, false);
-            *control_ns = *control_ns | (value & (ARM_CONTROL_FPCA_MASK | ARM_CONTROL_SFPA_MASK));
-        } else {
-            value &= ~ARM_CONTROL_SFPA_MASK;
+        /* Not banked bits are always stored in the Secure CONTROL bank.
+         * SFPA bit is not writable from the Non-secure state
+         * FPCA is writable from the Non-secure state only if NSACR.CP10 field is set.
+         */
+
+        if(!is_secure) {
+            if(env->v7m.nsacr & ARM_NSACR_CP10_MASK) {
+                env->v7m.control[M_REG_COMMON] &= ARM_CONTROL_FPCA_MASK;
+                env->v7m.control[M_REG_COMMON] |= value & ARM_CONTROL_FPCA_MASK;
+            }
+            value &= ~(ARM_CONTROL_SFPA_MASK | ARM_CONTROL_FPCA_MASK);
         }
-    } else if(reg_number == SP_32 || reg_number == OtherSP_32) {
+    } else if(reg_number == SP_32 || reg_number == OtherSP_32 || (reg_number >= MSPCURR_32 && reg_number <= PSPNS_32)) {
         //  bits [1:0] of SP are WI or SBZP
         value &= 0xFFFFFFFC;
     }
@@ -220,7 +320,7 @@ void tlib_set_register_value_32(int reg_number, uint32_t value)
 EXC_VOID_2(tlib_set_register_value_32, int, reg_number, uint32_t, value)
 
 //  64 bit support for VFP (Floating-Point coprocessor)
-#if defined(TARGET_PROTO_ARM_M)
+#if defined(TARGET_ARM32)
 uint64_t *get_reg_pointer_64(int reg)
 {
     switch(reg) {
@@ -245,6 +345,12 @@ EXC_INT_1(uint64_t, tlib_get_register_value_64, int, reg_number)
 
 void tlib_set_register_value_64(int reg_number, uint64_t value)
 {
+#ifdef TARGET_PROTO_ARM_M
+    if(D_0_64 <= reg_number && reg_number <= D_31_64) {
+        warn_about_fp_lsp("D", reg_number - D_0_64);
+    }
+#endif
+
     uint64_t *ptr = get_reg_pointer_64(reg_number);
     if(ptr == NULL) {
         tlib_abortf("Write to undefined CPU register number %d detected", reg_number);

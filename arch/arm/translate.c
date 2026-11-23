@@ -26,6 +26,7 @@
 #include <inttypes.h>
 
 #include "cpu.h"
+#include "exec-all.h"
 #include "system_registers.h"
 #include "tcg-mo.h"
 #include "ttable.h"
@@ -75,11 +76,6 @@
 /* We reuse the same 64-bit temporaries for efficiency.  */
 static TCGv_i64 cpu_V0, cpu_V1, cpu_M0;
 static TCGv_i32 cpu_R[16];
-#ifdef TARGET_PROTO_ARM_M
-static TCGv_i32 cpu_control_ns;
-static TCGv_i32 cpu_fpccr_s;
-static TCGv_i32 cpu_fpccr_ns;
-#endif
 static TCGv_i32 cpu_exclusive_val;
 static TCGv_i32 cpu_exclusive_high;
 
@@ -97,11 +93,6 @@ void translate_init(void)
     for(i = 0; i < 16; i++) {
         cpu_R[i] = tcg_global_mem_new_i32(TCG_AREG0, offsetof(CPUState, regs[i]), regnames[i]);
     }
-#ifdef TARGET_PROTO_ARM_M
-    cpu_control_ns = tcg_global_mem_new_i32(TCG_AREG0, offsetof(CPUState, v7m.control[M_REG_NS]), "control_ns");
-    cpu_fpccr_s = tcg_global_mem_new_i32(TCG_AREG0, offsetof(CPUState, v7m.fpccr[M_REG_S]), "fpccr_s");
-    cpu_fpccr_ns = tcg_global_mem_new_i32(TCG_AREG0, offsetof(CPUState, v7m.fpccr[M_REG_NS]), "fpccr_ns");
-#endif
 #ifdef TARGET_ARM64
     cpu_pc = tcg_global_mem_new(TCG_AREG0, offsetof(CPUState, pc), "pc");
 #endif
@@ -127,6 +118,16 @@ static inline void gen_set_pc(target_ulong value)
 void gen_sync_pc(DisasContext *dc)
 {
     gen_set_pc(dc->base.pc);
+}
+
+/* Generate a label used for skipping this instruction */
+int gen_condlabel(DisasContext *s)
+{
+    if(!s->condjmp) {
+        s->condlabel = gen_new_label();
+        s->condjmp = 1;
+    }
+    return s->condlabel;
 }
 
 /* Set a variable to the value of a CPU register.  */
@@ -844,7 +845,7 @@ static inline void gen_bx_im(DisasContext *s, uint32_t addr, int stack_announcem
 }
 
 /* Set PC and Thumb state from var.  var is marked as dead.  */
-static inline void gen_bx(DisasContext *s, TCGv var, int stack_announcement_type)
+static inline void gen_bx(DisasContext *s, TCGv var, int stack_announcement_type, bool allow_exc_return)
 {
     if(unlikely(s->base.guest_profile)) {
         generate_stack_announcement(var, stack_announcement_type, true);
@@ -852,6 +853,9 @@ static inline void gen_bx(DisasContext *s, TCGv var, int stack_announcement_type
     s->base.is_jmp = DISAS_UPDATE;
 #ifdef TARGET_PROTO_ARM_M
     gen_helper_v8m_bx_update_pc(cpu_env, var);
+    if(allow_exc_return) {
+        store_cpu_field(tcg_const_i32(1), v7m.can_do_exception_return);
+    }
 #else
     tcg_gen_andi_i32(cpu_R[15], var, ~1);
     tcg_gen_andi_i32(var, var, 1);
@@ -866,7 +870,7 @@ static inline void store_reg_bx(CPUState *env, DisasContext *s, int reg, TCGv va
 {
     if(reg == 15 && ENABLE_ARCH_7) {
         /* Mostly arithmetic on the PC, so no stack changes can be detected */
-        gen_bx(s, var, STACK_FRAME_NO_CHANGE);
+        gen_bx(s, var, STACK_FRAME_NO_CHANGE, false);
     } else {
         store_reg(s, reg, var);
     }
@@ -879,7 +883,7 @@ static inline void store_reg_bx(CPUState *env, DisasContext *s, int reg, TCGv va
 static inline void store_reg_from_load(CPUState *env, DisasContext *s, int reg, TCGv var, int stack_announcement_type)
 {
     if(reg == 15 && ENABLE_ARCH_5) {
-        gen_bx(s, var, stack_announcement_type);
+        gen_bx(s, var, stack_announcement_type, true);
     } else {
         store_reg(s, reg, var);
     }
@@ -3302,10 +3306,10 @@ static int generate_vcvt_insn(uint32_t insn, uint32_t rd, uint32_t rm, enum arm_
     return TRANS_STATUS_SUCCESS;
 }
 
-static void abort_on_half_prec(uint32_t insn, enum arm_fp_precision precision)
+static void abort_on_half_prec(uint32_t insn, enum arm_fp_precision precision, const char *name)
 {
     if(precision == HALF_PRECISION) {
-        tlib_abortf("Half-precision not yet supported for instruction with opcode: 0x%x\n", insn);
+        tlib_abortf("Half-precision not yet supported for instruction %s with opcode: 0x%x\n", name, insn);
     }
 }
 
@@ -3400,15 +3404,15 @@ static int disas_fpv5_insn(CPUState *env, DisasContext *s, enum arm_fp_precision
         return generate_vsel_insn(insn, rd, rn, rm, precision);
     } else if(is_insn_vminmaxnm(insn)) {
         /* VMINNM, VMAXNM */
-        abort_on_half_prec(insn, precision);
+        abort_on_half_prec(insn, precision, "VMINNM/VMAXNM");
         return generate_vminmaxnm_insn(insn, rd, rn, rm, precision);
     } else if(is_insn_vcvt(insn)) {
         /* VCVTA, VCVTN, VCVTP, VCVTM */
-        abort_on_half_prec(insn, precision);
+        abort_on_half_prec(insn, precision, "VCVTA/VCVTN/VCVTP/VCVTM");
         return generate_vcvt_insn(insn, rd, rm, precision);
     } else if(is_insn_vrint(insn)) {
         /* VRINTA, VRINTN, VRINTP, VRINTM */
-        abort_on_half_prec(insn, precision);
+        abort_on_half_prec(insn, precision, "VRINTA/VRINTN/VRINTP/VRINTM");
         return generate_vrint_insn(insn, rd, rm, precision);
     } else if(is_insn_vinsmovx(insn)) {
         /* VINS, VMOVX */
@@ -3447,18 +3451,15 @@ static int disas_vfp_insn(CPUState *env, DisasContext *s, uint32_t insn)
         }
         rn = (insn >> 16) & 0xf;
 
-        //  TODO: this is a hack for cortex-m. check if this is actually legal to issue fpscr if vfp is disabled.
-#ifdef TARGET_PROTO_ARM_M
-        if(!(rn == ARM_VFP_FPSCR))
-#endif
-        {
-            if(rn != ARM_VFP_FPSID && rn != ARM_VFP_FPEXC && rn != ARM_VFP_MVFR1 && rn != ARM_VFP_MVFR0) {
-                return 1;
-            }
+        if(rn != ARM_VFP_FPSID && rn != ARM_VFP_FPEXC && rn != ARM_VFP_MVFR1 && rn != ARM_VFP_MVFR0) {
+            return 1;
         }
     }
 #ifdef TARGET_PROTO_ARM_M
-    /* Lazy FP state preservation  */
+    /* Lazy FP state preservation
+     * WARNING: Currently the lazy state preservation will happen even if we hit an UNDEFINED instruction.
+     * We decided to ignore this problem for now.
+     */
     gen_helper_fp_lsp(cpu_env);
 #endif
 
@@ -3618,18 +3619,6 @@ static int disas_vfp_insn(CPUState *env, DisasContext *s, uint32_t insn)
                                     }
                                     tmp = load_cpu_field(vfp.xregs[rn]);
                                     break;
-#ifdef TARGET_PROTO_ARM_M
-                                case ARM_VFP_P0:
-                                    /*
-                                     * Access to P0 is only permitted if MVE is implemented.
-                                     * If it's not this becomes UNPREDICTABLE, we choose to bail out.
-                                     */
-                                    ARCH(MVE);
-                                    tmp = tcg_temp_new_i32();
-                                    gen_helper_vfp_get_vpr_p0(tmp, cpu_env);
-                                    break;
-                                    //  TODO(MVE): Add ARM_VFP_VPR
-#endif
                                 default:
                                     return 1;
                             }
@@ -3682,19 +3671,6 @@ static int disas_vfp_insn(CPUState *env, DisasContext *s, uint32_t insn)
                                 case ARM_VFP_FPINST2:
                                     store_cpu_field(tmp, vfp.xregs[rn]);
                                     break;
-#ifdef TARGET_PROTO_ARM_M
-                                case ARM_VFP_P0:
-                                    /*
-                                     * Access to P0 is only permitted if MVE is implemented.
-                                     * If it's not this becomes UNPREDICTABLE, we choose to bail out.
-                                     */
-                                    ARCH(MVE);
-                                    gen_helper_vfp_set_vpr_p0(cpu_env, tmp);
-                                    tcg_temp_free_i32(tmp);
-                                    gen_lookup_tb(s);
-                                    break;
-                                    //  TODO(MVE): Add ARM_VFP_VPR
-#endif
                                 default:
                                     return 1;
                             }
@@ -4251,53 +4227,7 @@ static int disas_vfp_insn(CPUState *env, DisasContext *s, uint32_t insn)
                     rd = VFP_SREG_D(insn);
                 }
 
-                if(rn == 0xf && (insn & 0x1B00000) == 0x900000 && (insn & 0xE00) == 0xA00) {
-#ifdef TARGET_PROTO_ARM_M
-                    /* VSCCLRM T1/T2 encodings */
-                    ARCH(8_1M);
-                    if(s->ns) {
-                        goto illegal_op;
-                    }
-
-                    /* T1 encoding */
-                    int reg_count = insn & 0xFF;
-                    int first_reg = 0;
-
-                    if(precision == DOUBLE_PRECISION) {
-                        reg_count >>= 1;
-                        first_reg = (insn >> 18) | ((insn >> 12) & 0xf);
-                    } else {
-                        first_reg = ((insn >> 11) & 0x1e) | ((insn >> 22) & 1);
-                    }
-
-                    TCGv_i64 zero;
-                    if(precision == DOUBLE_PRECISION) {
-                        zero = tcg_const_i64(0);
-                    } else {
-                        zero = tcg_const_i32(0);
-                    }
-                    for(int i = 0; i < reg_count; ++i) {
-                        int currentReg = i + first_reg;
-                        if(precision == DOUBLE_PRECISION) {
-                            tcg_gen_st_i64(zero, cpu_env, vfp_reg_offset(precision, currentReg));
-                        } else {
-                            tcg_gen_st_i32(zero, cpu_env, vfp_reg_offset(precision, currentReg));
-                        }
-                    }
-                    if(precision == DOUBLE_PRECISION) {
-                        tcg_temp_free_i64(zero);
-                    } else {
-                        tcg_temp_free_i32(zero);
-                    }
-
-                    /* Clear VPR */
-                    TCGv_i32 vpr_zeroed = tcg_const_i32(0);
-                    tcg_gen_st_i32(vpr_zeroed, cpu_env, load_cpu_field(v7m.vpr));
-                    tcg_temp_free_i32(vpr_zeroed);
-#else
-                    goto illegal_op;
-#endif
-                } else if((insn & 0x01200000) == 0x01000000) {
+                if((insn & 0x01200000) == 0x01000000) {
                     /* Single load/store */
                     offset = (insn & 0xff);
                     if(precision == HALF_PRECISION) {
@@ -4397,34 +4327,8 @@ static int disas_vfp_insn(CPUState *env, DisasContext *s, uint32_t insn)
             break;
         default:
             /* Should never happen.  */
-        illegal_op:
             return 1;
     }
-#ifdef TARGET_PROTO_ARM_M
-    /* set CONTROL.FPCA if FPCCR.ASPEN is set
-     * additionally set CONTROL.SFPA in Secure state */
-    tmp = tcg_temp_new_i32();
-    if(!s->ns) {
-        tcg_gen_shri_i32(tmp, cpu_fpccr_s, ARM_FPCCR_ASPEN - ARM_CONTROL_SFPA);
-        tcg_gen_andi_i32(tmp, tmp, ARM_CONTROL_SFPA_MASK);
-        tcg_gen_or_i32(cpu_control_ns, cpu_control_ns, tmp);
-    }
-    if(s->ns) {
-        /* Remember that FPCCR.ASPEN is banked */
-        tcg_gen_shri_i32(tmp, cpu_fpccr_ns, ARM_FPCCR_ASPEN - ARM_CONTROL_FPCA);
-    } else {
-        tcg_gen_shri_i32(tmp, cpu_fpccr_s, ARM_FPCCR_ASPEN - ARM_CONTROL_FPCA);
-    }
-
-    tcg_gen_andi_i32(tmp, tmp, ARM_CONTROL_FPCA_MASK);
-    tcg_gen_or_i32(cpu_control_ns, cpu_control_ns, tmp);
-
-    /* Update the "S" flag*/
-    tcg_gen_andi_i32(cpu_fpccr_s, cpu_fpccr_s, ~ARM_FPCCR_S_MASK);
-    tcg_gen_ori_i32(cpu_fpccr_s, cpu_fpccr_s, (!s->ns) << ARM_FPCCR_S);
-
-    tcg_temp_free_i32(tmp);
-#endif
     return 0;
 }
 
@@ -8061,17 +7965,15 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2, TCGv a
     gen_helper_release_global_memory_lock(cpu_env);
 }
 
-static void disas_arm_insn(CPUState *env, DisasContext *s)
+static void disas_arm_insn(CPUState *env, DisasContext *s, uint32_t insn)
 {
-    unsigned int cond, insn, val, op1, i, shift, rm, rs, rn, rd, sh;
+    unsigned int cond, val, op1, i, shift, rm, rs, rn, rd, sh;
     TCGv tmp;
     TCGv tmp2;
     TCGv tmp3;
     TCGv addr;
     TCGv_i64 tmp64;
     target_ulong current_pc = s->base.pc;
-
-    insn = ldl_code(s->base.pc);
 
     if(env->count_opcodes) {
         generate_opcode_count_increment(env, insn);
@@ -8434,7 +8336,7 @@ static void disas_arm_insn(CPUState *env, DisasContext *s)
                     ARCH(4T);
                     tmp = load_reg(s, rm);
                     /* Exit from subroutine if the target register is LR (r14)  */
-                    gen_bx(s, tmp, rm == 14 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE);
+                    gen_bx(s, tmp, rm == 14 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE, true);
                 } else if(op1 == 3) {
                     /* clz */
                     ARCH(5);
@@ -8452,7 +8354,7 @@ static void disas_arm_insn(CPUState *env, DisasContext *s)
                     /* Trivial implementation equivalent to bx.  */
                     tmp = load_reg(s, rm);
                     /* Same as bx */
-                    gen_bx(s, tmp, rm == 14 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE);
+                    gen_bx(s, tmp, rm == 14 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE, false);
                 } else {
                     goto illegal_op;
                 }
@@ -8469,7 +8371,7 @@ static void disas_arm_insn(CPUState *env, DisasContext *s)
                 tcg_gen_movi_i32(tmp2, s->base.pc);
                 store_reg(s, 14, tmp2);
                 /* Branch with link - new stack frame */
-                gen_bx(s, tmp, STACK_FRAME_ADD);
+                gen_bx(s, tmp, STACK_FRAME_ADD, false);
                 break;
             case 0x5: /* saturating add/subtract */
                 ARCH(5TE);
@@ -9203,9 +9105,9 @@ static void disas_arm_insn(CPUState *env, DisasContext *s)
                                     tmp = load_reg(s, rm);
                                     tmp2 = load_reg(s, rs);
                                     if(insn & (1 << 21)) {
-                                        gen_helper_udiv(tmp, tmp, tmp2);
+                                        gen_helper_udiv(tmp, cpu_env, tmp, tmp2);
                                     } else {
-                                        gen_helper_sdiv(tmp, tmp, tmp2);
+                                        gen_helper_sdiv(tmp, cpu_env, tmp, tmp2);
                                     }
                                     tcg_temp_free_i32(tmp2);
                                     store_reg(s, rn, tmp);
@@ -9493,6 +9395,11 @@ static void disas_arm_insn(CPUState *env, DisasContext *s)
                 break;
             case 0xf:
                 /* swi */
+                /* Check for semihosting call and intercept it in privileged mode to provide some semblance of security */
+                if((insn & 0xffffff) == 0x123456 && !s->user) {
+                    gen_exception_insn(s, 0, EXCP_SEMIHOST);
+                    break;
+                }
                 gen_set_pc_im(s->base.pc);
                 s->base.is_jmp = DISAS_SWI;
                 LOCK_TB(s->base.tb);
@@ -9591,10 +9498,10 @@ static int gen_thumb2_data_op(DisasContext *s, int op, int conds, uint32_t shift
     return 0;
 }
 
-#include "translate_lob.h"
-
 #ifdef TARGET_PROTO_ARM_M
+#include "translate_lob.h"
 #include "translate_mve.h"
+#include "translate_trustzone.h"
 #include "tcg-op-gvec.h"
 
 static bool mve_check_qreg_bank(int qmask)
@@ -9759,7 +9666,7 @@ static int do_2op_scalar(DisasContext *s, arg_2scalar *a, MVEGenTwoOpScalarFn fn
     TCGv_i32 rm;
 
     if(!mve_check_qreg_bank(a->qd | a->qn) || !fn) {
-        return false;
+        return TRANS_STATUS_ILLEGAL_INSN;
     }
     if(a->rm == 13 || a->rm == 15) {
         /* UNPREDICTABLE */
@@ -9969,6 +9876,39 @@ static int do_vmaxv(DisasContext *s, arg_vmaxv *a, MVEGenVADDVFn fn)
 }
 
 /*
+ * v8.1M MVE shifts
+ */
+static bool do_mve_sh_i(DisasContext *s, arg_mve_sh_i *arg, MVEShiftImmFn *fn)
+{
+    if(!ENABLE_ARCH_8_1M) {
+        /* Decode falls through to ORR/MOV UNPREDICTABLE handling */
+        return TRANS_STATUS_SUCCESS;
+    }
+    if(!ENABLE_ARCH_MVE || arg->rda == 13 || arg->rda == 15) {
+        /* Rda == 13 or 15 is UNPREDICTABLE; we choose to treat it as ILLEGAL */
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+    if(arg->shim == 0) {
+        arg->shim = 32;
+    }
+    fn(cpu_R[arg->rda], cpu_R[arg->rda], arg->shim);
+
+    return TRANS_STATUS_SUCCESS;
+}
+
+static int do_mve_sh_rr(DisasContext *s, arg_mve_sh_rr *a, MVEShiftFn *fn)
+{
+    if(!ENABLE_ARCH_MVE || a->rda == 13 || a->rda == 15 || a->rm == 13 || a->rm == 15 || a->rm == a->rda) {
+        /* These rda/rm cases are UNPREDICTABLE; we choose to UNDEF */
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+
+    /* The helper takes care of the sign-extension of the low 8 bits of Rm */
+    fn(cpu_R[a->rda], cpu_env, cpu_R[a->rda], cpu_R[a->rm]);
+    return TRANS_STATUS_SUCCESS;
+}
+
+/*
  * v8.1M MVE wide-shifts
  */
 static bool do_mve_shl_ri(DisasContext *s, arg_mve_shl_ri *arg, MVEWideShiftImmFn *fn)
@@ -9978,10 +9918,6 @@ static bool do_mve_shl_ri(DisasContext *s, arg_mve_shl_ri *arg, MVEWideShiftImmF
 
     if(!ENABLE_ARCH_8_1M) {
         /* Decode falls through to ORR/MOV UNPREDICTABLE handling */
-        return TRANS_STATUS_SUCCESS;
-    }
-    if(arg->rdahi == 15) {
-        /* These are a different encoding (SQSHL/SRSHR/UQSHL/URSHR) */
         return TRANS_STATUS_SUCCESS;
     }
     if(!ENABLE_ARCH_MVE || arg->rdahi == 13) {
@@ -10009,10 +9945,37 @@ static bool do_mve_shl_ri(DisasContext *s, arg_mve_shl_ri *arg, MVEWideShiftImmF
     return TRANS_STATUS_SUCCESS;
 }
 
+static int do_mve_shl_rr(DisasContext *s, arg_mve_shl_rr *a, MVEWideShiftFn *fn)
+{
+    TCGv_i64 rda;
+    TCGv_i32 rdalo, rdahi;
+
+    if(!ENABLE_ARCH_MVE || a->rdahi == 13 || a->rm == 13 || a->rm == 15 || a->rm == a->rdahi || a->rm == a->rdalo) {
+        /* These rdahi/rdalo/rm cases are UNPREDICTABLE; we choose to UNDEF */
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+
+    rda = tcg_temp_new_i64();
+    rdalo = load_reg(s, a->rdalo);
+    rdahi = load_reg(s, a->rdahi);
+    tcg_gen_concat_i32_i64(rda, rdalo, rdahi);
+
+    /* The helper takes care of the sign-extension of the low 8 bits of Rm */
+    fn(rda, cpu_env, rda, cpu_R[a->rm]);
+
+    tcg_gen_extrl_i64_i32(rdalo, rda);
+    tcg_gen_extrh_i64_i32(rdahi, rda);
+    store_reg(s, a->rdalo, rdalo);
+    store_reg(s, a->rdahi, rdahi);
+    tcg_temp_free_i64(rda);
+
+    return TRANS_STATUS_SUCCESS;
+}
+
 /* This macro is just to make the arrays more compact in these functions */
 #define F(OP) glue(gen_mve_, OP)
 
-static int trans_vld4(DisasContext *s, uint32_t insn)
+static int trans_vld4(DisasContext *s, arg_vldst_il *a)
 {
     static MVEGenLdStIlFn *const fns[4][4] = {
         { F(vld40b), F(vld40h), F(vld40w), NULL },
@@ -10020,15 +9983,13 @@ static int trans_vld4(DisasContext *s, uint32_t insn)
         { F(vld42b), F(vld42h), F(vld42w), NULL },
         { F(vld43b), F(vld43h), F(vld43w), NULL },
     };
-    arg_vldst_il a;
-    extract_arg_vldst_il(&a, insn);
 
     /* We use 4 consecutive vector registers */
-    if(a.qd > 4) {
+    if(a->qd > 4) {
         return TRANS_STATUS_ILLEGAL_INSN;
     }
 
-    return do_vldst_il(s, &a, fns[a.pat][a.size], 64);
+    return do_vldst_il(s, a, fns[a->pat][a->size], 64);
 }
 
 static int trans_vld2(DisasContext *s, arg_vldst_il *a)
@@ -10045,6 +10006,38 @@ static int trans_vld2(DisasContext *s, arg_vldst_il *a)
         return TRANS_STATUS_ILLEGAL_INSN;
     }
 
+    return do_vldst_il(s, a, fns[a->pat][a->size], 32);
+}
+
+static bool trans_vst4(DisasContext *s, arg_vldst_il *a)
+{
+    static MVEGenLdStIlFn *const fns[4][4] = {
+        { F(vst40b), F(vst40h), F(vst40w), NULL },
+        { F(vst41b), F(vst41h), F(vst41w), NULL },
+        { F(vst42b), F(vst42h), F(vst42w), NULL },
+        { F(vst43b), F(vst43h), F(vst43w), NULL },
+    };
+
+    /* We use 4 consecutive vector registers */
+    if(a->qd > 4) {
+        return false;
+    }
+    return do_vldst_il(s, a, fns[a->pat][a->size], 64);
+}
+
+static bool trans_vst2(DisasContext *s, arg_vldst_il *a)
+{
+    static MVEGenLdStIlFn *const fns[4][4] = {
+        { F(vst20b), F(vst20h), F(vst20w), NULL },
+        { F(vst21b), F(vst21h), F(vst21w), NULL },
+        { NULL,      NULL,      NULL,      NULL },
+        { NULL,      NULL,      NULL,      NULL },
+    };
+
+    /* We use 2 consecutive vector registers */
+    if(a->qd > 6) {
+        return false;
+    }
     return do_vldst_il(s, a, fns[a->pat][a->size], 32);
 }
 
@@ -10078,8 +10071,858 @@ DO_VLDST_WIDE_NARROW(vldstb_h, vldrb_sh, vldrb_uh, vstrb_h, MO_8)
 DO_VLDST_WIDE_NARROW(vldstb_w, vldrb_sw, vldrb_uw, vstrb_w, MO_8)
 DO_VLDST_WIDE_NARROW(vldsth_w, vldrh_sw, vldrh_uw, vstrh_w, MO_16)
 
+static int do_ldst_sg(DisasContext *s, arg_vldst_sg *a, MVEGenLdStSGFn fn)
+{
+    TCGv_i32 addr;
+    TCGv_ptr qd, qm;
+
+    if(!mve_check_qreg_bank(a->qd | a->qm) || !fn || a->rn == 15) {
+        /* Rn case is UNPREDICTABLE */
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+
+    if(!mve_eci_check(s)) {
+        return TRANS_STATUS_SUCCESS;
+    }
+
+    gen_helper_fp_lsp(cpu_env);
+
+    addr = load_reg(s, a->rn);
+    qd = mve_qreg_ptr(a->qd);
+    qm = mve_qreg_ptr(a->qm);
+
+    fn(cpu_env, qd, qm, addr);
+
+    tcg_temp_free_ptr(qm);
+    tcg_temp_free_ptr(qd);
+    tcg_temp_free_i32(addr);
+
+    mve_update_eci(s);
+
+    return TRANS_STATUS_SUCCESS;
+}
+
+static int trans_vstr_sg(DisasContext *s, arg_vldst_sg *a)
+{
+    static MVEGenLdStSGFn *const fns[2][4][4] = {
+        { { F(vstrb_sg_ub), F(vstrb_sg_uh), F(vstrb_sg_uw), NULL },
+         { NULL, F(vstrh_sg_uh), F(vstrh_sg_uw), NULL },
+         { NULL, NULL, F(vstrw_sg_uw), NULL },
+         { NULL, NULL, NULL, F(vstrd_sg_ud) }    },
+        { { NULL, NULL, NULL, NULL },
+         { NULL, F(vstrh_sg_os_uh), F(vstrh_sg_os_uw), NULL },
+         { NULL, NULL, F(vstrw_sg_os_uw), NULL },
+         { NULL, NULL, NULL, F(vstrd_sg_os_ud) } }
+    };
+    return do_ldst_sg(s, a, fns[a->os][a->msize][a->size]);
+}
+
+static int trans_vldr_s_sg(DisasContext *s, arg_vldst_sg *a)
+{
+    static MVEGenLdStSGFn *const fns[2][4][4] = {
+        { { NULL, F(vldrb_sg_sh), F(vldrb_sg_sw), NULL },
+         { NULL, NULL, F(vldrh_sg_sw), NULL },
+         { NULL, NULL, NULL, NULL },
+         { NULL, NULL, NULL, NULL } },
+        { { NULL, NULL, NULL, NULL },
+         { NULL, NULL, F(vldrh_sg_os_sw), NULL },
+         { NULL, NULL, NULL, NULL },
+         { NULL, NULL, NULL, NULL } }
+    };
+    if(a->qd == a->qm) {
+        return TRANS_STATUS_ILLEGAL_INSN; /* UNPREDICTABLE */
+    }
+    return do_ldst_sg(s, a, fns[a->os][a->msize][a->size]);
+}
+
+static int trans_vldr_u_sg(DisasContext *s, arg_vldst_sg *a)
+{
+    static MVEGenLdStSGFn *const fns[2][4][4] = {
+        { { F(vldrb_sg_ub), F(vldrb_sg_uh), F(vldrb_sg_uw), NULL },
+         { NULL, F(vldrh_sg_uh), F(vldrh_sg_uw), NULL },
+         { NULL, NULL, F(vldrw_sg_uw), NULL },
+         { NULL, NULL, NULL, F(vldrd_sg_ud) }    },
+        { { NULL, NULL, NULL, NULL },
+         { NULL, F(vldrh_sg_os_uh), F(vldrh_sg_os_uw), NULL },
+         { NULL, NULL, F(vldrw_sg_os_uw), NULL },
+         { NULL, NULL, NULL, F(vldrd_sg_os_ud) } }
+    };
+    if(a->qd == a->qm) {
+        return TRANS_STATUS_ILLEGAL_INSN; /* UNPREDICTABLE */
+    }
+    return do_ldst_sg(s, a, fns[a->os][a->msize][a->size]);
+}
+
 #undef DO_VLDST_WIDE_NARROW
 #undef F
+
+static int do_ldst_sg_imm(DisasContext *s, arg_vldst_sg_imm *a, MVEGenLdStSGFn *fn, unsigned int msize)
+{
+    uint32_t offset;
+    TCGv_ptr qd, qm;
+    TCGv_i32 off;
+
+    if(!mve_check_qreg_bank(a->qd | a->qm) || !fn) {
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+
+    if(!mve_eci_check(s)) {
+        return TRANS_STATUS_SUCCESS;
+    }
+
+    gen_helper_fp_lsp(cpu_env);
+
+    offset = a->imm << msize;
+    if(!a->a) {
+        offset = -offset;
+    }
+
+    qd = mve_qreg_ptr(a->qd);
+    qm = mve_qreg_ptr(a->qm);
+    off = tcg_const_i32(offset);
+
+    fn(cpu_env, qd, qm, off);
+
+    tcg_temp_free_i32(off);
+    tcg_temp_free_ptr(qm);
+    tcg_temp_free_ptr(qd);
+
+    mve_update_eci(s);
+    return TRANS_STATUS_SUCCESS;
+}
+
+static int trans_vstrw_sg_imm(DisasContext *s, arg_vldst_sg_imm *a)
+{
+    static MVEGenLdStSGFn *const fns[] = {
+        gen_helper_mve_vstrw_sg_uw,
+        gen_helper_mve_vstrw_sg_wb_uw,
+    };
+    return do_ldst_sg_imm(s, a, fns[a->w], MO_32);
+}
+
+static int trans_vstrd_sg_imm(DisasContext *s, arg_vldst_sg_imm *a)
+{
+    static MVEGenLdStSGFn *const fns[] = {
+        gen_helper_mve_vstrd_sg_ud,
+        gen_helper_mve_vstrd_sg_wb_ud,
+    };
+    return do_ldst_sg_imm(s, a, fns[a->w], MO_64);
+}
+
+static int trans_vldrw_sg_imm(DisasContext *s, arg_vldst_sg_imm *a)
+{
+    static MVEGenLdStSGFn *const fns[] = {
+        gen_helper_mve_vldrw_sg_uw,
+        gen_helper_mve_vldrw_sg_wb_uw,
+    };
+    if(a->qd == a->qm) {
+        return TRANS_STATUS_ILLEGAL_INSN; /* UNPREDICTABLE */
+    }
+    return do_ldst_sg_imm(s, a, fns[a->w], MO_32);
+}
+
+static int trans_vldrd_sg_imm(DisasContext *s, arg_vldst_sg_imm *a)
+{
+    static MVEGenLdStSGFn *const fns[] = {
+        gen_helper_mve_vldrd_sg_ud,
+        gen_helper_mve_vldrd_sg_wb_ud,
+    };
+    if(a->qd == a->qm) {
+        return TRANS_STATUS_ILLEGAL_INSN; /* UNPREDICTABLE */
+    }
+    return do_ldst_sg_imm(s, a, fns[a->w], MO_64);
+}
+
+/*
+ * Handle M-profile early check for disabled coprocessor.
+ * The NOCP exception is emited if the coprocessor is disabled.
+ * Otherwise we return that check was successful
+ * and the proper VFP/etc decode will handle the instruction.
+ */
+static bool check_coproc_enabled(DisasContext *s, uint32_t insn)
+{
+
+    /* If the instruction is in one of the following spaces it is a coprocessor instruction. */
+    bool in_corpoc_space_1 = (insn & 0xEF000000) == 0xEE000000;
+    bool in_corpoc_space_2 = (insn & 0xEE000000) == 0xEC000000;
+    bool in_corpoc_space_v81m = (insn & 0xEF000000) == 0xEF000000;
+
+    uint32_t cp;
+
+    if(in_corpoc_space_1 || in_corpoc_space_2) {
+        cp = extract32(insn, 8, 4);
+
+        if(cp == 11) {
+            /* cp11 is governed by the cp10 enable */
+            cp = 10;
+        }
+
+        if(arm_feature(env, ARM_FEATURE_V8_1M) && (cp == 8 || cp == 9 || cp == 14 || cp == 15)) {
+            /* in v8.1M cp 8, 9, 14, 15 also are governed by the cp10 enable */
+            cp = 10;
+        }
+    } else if(arm_feature(env, ARM_FEATURE_V8_1M) && in_corpoc_space_v81m) {
+        /* for v8.1M instructions in this space are assigned to cp10 */
+        cp = 10;
+    } else {
+        /* return true and continue decoding if instruction is not in any coprocessor space */
+        return true;
+    }
+
+    if(cp != 10 || !s->vfp_enabled) {
+        /* we don't support tb flags for other coprocessors so just raise NOCP if it's not a coprocessor guarded by cp10 */
+        gen_exception_insn(s, 4, EXCP_NOCP);
+        return false;
+    }
+
+    return true;
+}
+
+/*
+ * M-profile provides two different sets of instructions that can
+ * access floating point system registers: VMSR/VMRS (which move
+ * to/from a general purpose register) and VLDR/VSTR sysreg (which
+ * move directly to/from memory). In some cases there are also side
+ * effects which must happen after any write to memory (which could
+ * cause an exception). So we implement the common logic for the
+ * sysreg access in gen_M_fp_sysreg_write() and gen_M_fp_sysreg_read(),
+ * which take pointers to callback functions which will perform the
+ * actual "read/write general purpose register" and "read/write
+ * memory" operations.
+ */
+
+/*
+ * Emit code to store the sysreg to its final destination; frees the
+ * TCG temp 'value' it is passed. do_access is true to do the store,
+ * and false to skip it and only perform side-effects like base
+ * register writeback.
+ */
+typedef void fp_sysreg_storefn(DisasContext *s, void *opaque, TCGv_i32 value, bool do_access);
+/*
+ * Emit code to load the value to be copied to the sysreg; returns
+ * a new TCG temporary. do_access is true to do the store,
+ * and false to skip it and only perform side-effects like base
+ * register writeback.
+ */
+typedef TCGv_i32 fp_sysreg_loadfn(DisasContext *s, void *opaque, bool do_access);
+
+/* Common decode/access checks for fp sysreg read/write */
+typedef enum fp_sysreg_check_result {
+    fp_sysreg_check_failed,   /* caller should return false */
+    fp_sysreg_check_done,     /* caller should return true */
+    fp_sysreg_check_continue, /* caller should continue generating code */
+} fp_sysreg_check_result;
+
+static fp_sysreg_check_result fp_sysreg_checks(DisasContext *s, int regno)
+{
+    /*
+     * Technically this should be MVFR1 register check, but it is good enough of a replacement.
+     * I'm not even sure we support cpu specific values for MVFR1.
+     */
+    if(!arm_feature(env, ARM_FEATURE_VFP) && !arm_feature(env, ARM_FEATURE_MVE)) {
+        return fp_sysreg_check_failed;
+    }
+
+    switch(regno) {
+        case ARM_VFP_FPSCR:
+        case INTERNAL_VFP_FPSCR_NZCV:
+            break;
+        case ARM_VFP_FPSCR_NZCVQC:
+            if(!arm_feature(env, ARM_FEATURE_V8_1M)) {
+                return fp_sysreg_check_failed;
+            }
+            break;
+        case ARM_VFP_VPR:
+        case ARM_VFP_P0:
+            if(!arm_feature(env, ARM_FEATURE_MVE)) {
+                return fp_sysreg_check_failed;
+            }
+            break;
+        case ARM_VFP_FPCXT_NS:
+        case ARM_VFP_FPCXT_S:
+            if(!arm_feature(env, ARM_FEATURE_V8_1M)) {
+                return fp_sysreg_check_failed;
+            }
+            if(s->ns) {
+                return fp_sysreg_check_failed;
+            }
+            break;
+
+        default:
+            return fp_sysreg_check_failed;
+    }
+
+    /*
+     * FPCXT_NS is a special case: it has specific handling for
+     * "current FP state is inactive", and must do the PreserveFPState()
+     * but not the usual full set of actions done by ExecuteFPCheck().
+     * So we don't call vfp_access_check() and the callers must handle this.
+     */
+    if(regno != ARM_VFP_FPCXT_NS) {
+        gen_helper_fp_lsp(cpu_env);
+    }
+    return fp_sysreg_check_continue;
+}
+
+static void gen_branch_fpinactive(DisasContext *s, TCGCond cond, int label)
+{
+    /*
+     * FPCXT_NS is a special case: it has specific handling for
+     * "current FP state is inactive", and must do the PreserveFPState()
+     * but not the usual full set of actions done by ExecuteFPCheck().
+     * We don't have a TB flag that matches the fpinactive check, so we
+     * do it at runtime as we don't expect FPCXT_NS accesses to be frequent.
+     *
+     * Emit code that checks fpinactive and does a conditional
+     * branch to label based on it:
+     *  if cond is TCG_COND_NE then branch if fpinactive != 0 (ie if inactive)
+     *  if cond is TCG_COND_EQ then branch if fpinactive == 0 (ie if active)
+     */
+    assert(cond == TCG_COND_EQ || cond == TCG_COND_NE);
+
+    /* fpinactive = FPCCR_NS.ASPEN == 1 && CONTROL.FPCA == 0 */
+    TCGv_i32 aspen, fpca;
+    aspen = load_cpu_field(v7m.fpccr[M_REG_NS]);
+    /* We're reading not banked field */
+    fpca = load_cpu_field(v7m.control[M_REG_COMMON]);
+    tcg_gen_andi_i32(aspen, aspen, ARM_FPCCR_ASPEN_MASK);
+    tcg_gen_xori_i32(aspen, aspen, ARM_FPCCR_ASPEN_MASK);
+    tcg_gen_andi_i32(fpca, fpca, ARM_CONTROL_FPCA_MASK);
+    tcg_gen_or_i32(fpca, fpca, aspen);
+    tcg_gen_brcondi_i32(tcg_invert_cond(cond), fpca, 0, label);
+    tcg_temp_free_i32(aspen);
+    tcg_temp_free_i32(fpca);
+}
+
+static bool gen_M_fp_sysreg_write(DisasContext *s, int regno, fp_sysreg_loadfn *loadfn, void *opaque)
+{
+    /* Do a write to an M-profile floating point system register */
+    TCGv_i32 tmp;
+    int lab_end = 0;
+
+    switch(fp_sysreg_checks(s, regno)) {
+        case fp_sysreg_check_failed:
+            return TRANS_STATUS_ILLEGAL_INSN;
+        case fp_sysreg_check_done:
+            return TRANS_STATUS_SUCCESS;
+        case fp_sysreg_check_continue:
+            break;
+    }
+
+    switch(regno) {
+        case ARM_VFP_FPSCR:
+            tmp = loadfn(s, opaque, true);
+            gen_helper_vfp_set_fpscr(cpu_env, tmp);
+            tcg_temp_free_i32(tmp);
+            gen_lookup_tb(s);
+            break;
+        case ARM_VFP_FPSCR_NZCVQC: {
+            TCGv_i32 fpscr;
+            tmp = loadfn(s, opaque, true);
+            if(arm_feature(env, ARM_FEATURE_MVE)) {
+                /* QC is only present for MVE; otherwise RES0 */
+                TCGv_i32 qc = tcg_temp_new_i32();
+                TCG_GEN_FIELD_EX32(qc, tmp, VFP_FPSCR, QC);
+                store_cpu_field(qc, vfp.qc);
+            }
+            tcg_gen_andi_i32(tmp, tmp, FIELD_MASK(VFP_FPSCR, NZCV));
+            fpscr = load_cpu_field(vfp.xregs[ARM_VFP_FPSCR]);
+            tcg_gen_andi_i32(fpscr, fpscr, ~FIELD_MASK(VFP_FPSCR, NZCV));
+            tcg_gen_or_i32(fpscr, fpscr, tmp);
+            store_cpu_field(fpscr, vfp.xregs[ARM_VFP_FPSCR]);
+            tcg_temp_free_i32(tmp);
+            break;
+        }
+        case ARM_VFP_VPR:
+            /* Behaves as NOP if not privileged */
+            if(s->user) {
+                loadfn(s, opaque, false);
+                break;
+            }
+            tmp = loadfn(s, opaque, true);
+            store_cpu_field(tmp, v7m.vpr);
+            break;
+        case ARM_VFP_P0: {
+            TCGv_i32 vpr;
+            tmp = loadfn(s, opaque, true);
+            vpr = load_cpu_field(v7m.vpr);
+            TCG_GEN_FIELD_DP32(vpr, vpr, tmp, V7M_VPR, P0);
+            store_cpu_field(vpr, v7m.vpr);
+            tcg_temp_free_i32(tmp);
+            break;
+        }
+        case ARM_VFP_FPCXT_NS: {
+            int lab_active = gen_new_label();
+
+            lab_end = gen_new_label();
+            gen_branch_fpinactive(s, TCG_COND_EQ, lab_active);
+            /*
+             * fpinactive case: write is a NOP, so only do side effects
+             * like register writeback before we branch to end
+             */
+            loadfn(s, opaque, false);
+            tcg_gen_br(lab_end);
+
+            gen_set_label(lab_active);
+            /*
+             * !fpinactive: if FPU disabled, take NOCP exception;
+             * otherwise PreserveFPState(), and then FPCXT_NS writes
+             * behave the same as FPCXT_S writes.
+             */
+
+            gen_helper_fp_lsp_no_context(cpu_env);
+        }
+        /* fall through */
+        case ARM_VFP_FPCXT_S: {
+            TCGv_i32 sfpa, control;
+            /*
+             * Set FPSCR and CONTROL.SFPA from value; the new FPSCR takes
+             * bits [27:0] from value and zeroes bits [31:28].
+             */
+            tmp = loadfn(s, opaque, true);
+            sfpa = tcg_temp_new_i32();
+
+            tcg_gen_shri_i32(sfpa, tmp, 31);
+
+            /* Write not banked SFPA field */
+            control = load_cpu_field(v7m.control[M_REG_COMMON]);
+            tcg_gen_deposit_i32(control, control, sfpa, ARM_CONTROL_SFPA, 1);
+            store_cpu_field(control, v7m.control[M_REG_COMMON]);
+
+            tcg_gen_andi_i32(tmp, tmp, ~FIELD_MASK(VFP_FPSCR, NZCV));
+            gen_helper_vfp_set_fpscr(cpu_env, tmp);
+
+            tcg_temp_free_i32(tmp);
+            tcg_temp_free_i32(sfpa);
+            break;
+        }
+        default:
+            g_assert_not_reached();
+    }
+    if(lab_end) {
+        gen_set_label(lab_end);
+    }
+    return TRANS_STATUS_SUCCESS;
+}
+
+static int gen_M_fp_sysreg_read(DisasContext *s, int regno, fp_sysreg_storefn *storefn, void *opaque)
+{
+    /* Do a read from an M-profile floating point system register */
+    TCGv_i32 tmp;
+    int lab_end = 0;
+    bool lookup_tb = false;
+
+    switch(fp_sysreg_checks(s, regno)) {
+        case fp_sysreg_check_failed:
+            return TRANS_STATUS_ILLEGAL_INSN;
+        case fp_sysreg_check_done:
+            return TRANS_STATUS_SUCCESS;
+        case fp_sysreg_check_continue:
+            break;
+    }
+
+    if(regno == ARM_VFP_FPSCR_NZCVQC && !arm_feature(env, ARM_FEATURE_MVE)) {
+        /* QC is RES0 without MVE, so NZCVQC simplifies to NZCV */
+        regno = INTERNAL_VFP_FPSCR_NZCV;
+    }
+
+    switch(regno) {
+        case ARM_VFP_FPSCR:
+            tmp = tcg_temp_local_new_i32();
+            gen_helper_vfp_get_fpscr(tmp, cpu_env);
+            storefn(s, opaque, tmp, true);
+            break;
+        case ARM_VFP_FPSCR_NZCVQC:
+            tmp = tcg_temp_local_new_i32();
+            gen_helper_vfp_get_fpscr(tmp, cpu_env);
+            tcg_gen_andi_i32(tmp, tmp, FIELD_MASK(VFP_FPSCR, NZCVQC));
+            storefn(s, opaque, tmp, true);
+            break;
+        case INTERNAL_VFP_FPSCR_NZCV:
+            /*
+             * Read just NZCV; this is a special case to avoid the
+             * helper call for the "VMRS to CPSR.NZCV" insn.
+             */
+            tmp = load_cpu_field(vfp.xregs[ARM_VFP_FPSCR]);
+            tcg_gen_andi_i32(tmp, tmp, FIELD_MASK(VFP_FPSCR, NZCV));
+            storefn(s, opaque, tmp, true);
+            break;
+        case ARM_VFP_VPR:
+            /* Behaves as NOP if not privileged */
+            if(s->user) {
+                storefn(s, opaque, 0, false);
+                break;
+            }
+            tmp = load_cpu_field(v7m.vpr);
+            storefn(s, opaque, tmp, true);
+            break;
+        case ARM_VFP_P0:
+            tmp = load_cpu_field(v7m.vpr);
+            TCG_GEN_FIELD_EX32(tmp, tmp, V7M_VPR, P0);
+            storefn(s, opaque, tmp, true);
+            break;
+        case ARM_VFP_FPCXT_NS: {
+            TCGv_i32 sfpa, fpscr, fpdscr, control;
+            int lab_active = gen_new_label();
+
+            lookup_tb = true;
+
+            gen_branch_fpinactive(s, TCG_COND_EQ, lab_active);
+            /* fpinactive case: reads as FPDSCR_NS */
+            tmp = load_cpu_field(v7m.fpdscr[M_REG_NS]);
+            storefn(s, opaque, tmp, true);
+            lab_end = gen_new_label();
+            tcg_gen_br(lab_end);
+
+            gen_set_label(lab_active);
+            /*
+             * !fpinactive: if FPU disabled, take NOCP exception;
+             * otherwise PreserveFPState(), and then FPCXT_NS
+             * reads the same as FPCXT_S.
+             */
+
+            gen_helper_fp_lsp_no_context(cpu_env);
+
+            tmp = tcg_temp_local_new_i32();
+            sfpa = tcg_temp_local_new_i32();
+            fpscr = tcg_temp_local_new_i32();
+
+            /* Read SFPA from the common bank */
+            control = load_cpu_field(v7m.control[M_REG_COMMON]);
+
+            gen_helper_vfp_get_fpscr(fpscr, cpu_env);
+            tcg_gen_andi_i32(tmp, fpscr, ~FIELD_MASK(VFP_FPSCR, NZCV));
+            tcg_gen_andi_i32(sfpa, control, ARM_CONTROL_SFPA_MASK);
+            tcg_gen_shli_i32(sfpa, sfpa, 31 - ARM_CONTROL_SFPA);
+            tcg_gen_or_i32(tmp, tmp, sfpa);
+            /* Store result before updating FPSCR, in case it faults */
+            storefn(s, opaque, tmp, true); /* free tmp */
+
+            /* If SFPA is zero then set FPSCR from FPDSCR_NS */
+            fpdscr = load_cpu_field(v7m.fpdscr[M_REG_NS]);
+            TCGv_i32 zero = tcg_const_i32(0);
+            tcg_gen_movcond_i32(TCG_COND_EQ, fpscr, sfpa, zero, fpdscr, fpscr);
+            tcg_temp_free_i32(zero);
+            gen_helper_vfp_set_fpscr(cpu_env, fpscr);
+
+            tcg_temp_free_i32(fpdscr);
+
+            tcg_temp_free_i32(sfpa);
+            tcg_temp_free_i32(fpscr);
+            tcg_temp_free_i32(control);
+            break;
+        }
+        case ARM_VFP_FPCXT_S: {
+
+            TCGv_i32 sfpa, fpscr, control;
+            /* Bits [27:0] from FPSCR, bit [31] from CONTROL.SFPA */
+            tmp = tcg_temp_local_new_i32();
+            sfpa = tcg_temp_local_new_i32();
+
+            /* Read SFPA from the common bank */
+            control = load_cpu_field(v7m.control[M_REG_COMMON]);
+
+            gen_helper_vfp_get_fpscr(tmp, cpu_env);
+            tcg_gen_andi_i32(tmp, tmp, ~FIELD_MASK(VFP_FPSCR, NZCV));
+            tcg_gen_andi_i32(sfpa, control, ARM_CONTROL_SFPA_MASK);
+            tcg_gen_shli_i32(sfpa, sfpa, 31 - ARM_CONTROL_SFPA);
+            tcg_gen_or_i32(tmp, tmp, sfpa);
+
+            tcg_temp_free_i32(sfpa);
+            /*
+             * Store result before updating FPSCR etc, in case
+             * it is a memory write which causes an exception.
+             */
+            storefn(s, opaque, tmp, true); /* free tmp */
+
+            /*
+             * Now we must reset FPSCR from FPDSCR_NS, and clear
+             * CONTROL.SFPA; so we'll end the TB here.
+             */
+            fpscr = load_cpu_field(v7m.fpdscr[M_REG_NS]);
+            gen_helper_vfp_set_fpscr(cpu_env, fpscr);
+            tcg_temp_free_i32(fpscr);
+
+            tcg_gen_andi_i32(control, control, ~ARM_CONTROL_SFPA_MASK);
+            store_cpu_field(control, v7m.control[M_REG_COMMON]); /* free control */
+
+            lookup_tb = true;
+            break;
+        }
+        default:
+            g_assert_not_reached();
+    }
+
+    if(lab_end) {
+        gen_set_label(lab_end);
+    }
+    if(lookup_tb) {
+        gen_lookup_tb(s);
+    }
+    return TRANS_STATUS_SUCCESS;
+}
+
+static void fp_sysreg_to_gpr(DisasContext *s, void *opaque, TCGv_i32 value, bool do_access)
+{
+    arg_vmsr_vmrs *a = opaque;
+
+    if(!do_access) {
+        return;
+    }
+
+    if(a->rt == 15) {
+        /* Set the 4 flag bits in the CPSR */
+        gen_set_nzcv(value);
+        tcg_temp_free_i32(value);
+    } else {
+        store_reg(s, a->rt, value);
+    }
+}
+
+static TCGv_i32 gpr_to_fp_sysreg(DisasContext *s, void *opaque, bool do_access)
+{
+    arg_vmsr_vmrs *a = opaque;
+
+    if(!do_access) {
+        return 0;
+    }
+    return load_reg(s, a->rt);
+}
+
+static int trans_vmsr_vmrs(DisasContext *s, arg_vmsr_vmrs *a)
+{
+    /*
+     * Accesses to R15 are UNPREDICTABLE; we choose to undef.
+     * FPSCR -> r15 is a special case which writes to the PSR flags;
+     * set a->reg to a special value to tell gen_M_fp_sysreg_read()
+     * we only care about the top 4 bits of FPSCR there.
+     */
+    if(a->rt == 15) {
+        if(a->l && a->reg == ARM_VFP_FPSCR) {
+            a->reg = INTERNAL_VFP_FPSCR_NZCV;
+        } else {
+            return TRANS_STATUS_ILLEGAL_INSN;
+        }
+    }
+
+    if(a->l) {
+        /* VMRS, move FP system register to gp register */
+        return gen_M_fp_sysreg_read(s, a->reg, fp_sysreg_to_gpr, a);
+    } else {
+        /* VMSR, move gp register to FP system register */
+        return gen_M_fp_sysreg_write(s, a->reg, gpr_to_fp_sysreg, a);
+    }
+}
+
+static void fp_sysreg_to_memory(DisasContext *s, void *opaque, TCGv_i32 value, bool do_access)
+{
+    arg_vldr_vstr_sysreg *a = opaque;
+    uint32_t offset = a->imm;
+    TCGv_i32 addr;
+
+    if(!a->a) {
+        offset = -offset;
+    }
+
+    if(!do_access && !a->w) {
+        return;
+    }
+
+    addr = load_reg(s, a->rn);
+    if(a->p) {
+        tcg_gen_addi_i32(addr, addr, offset);
+    }
+
+    //  TODO: Add stack check (ViolatesSPLim), check that says if SP won't violate its boundaries after writeback
+
+    if(do_access) {
+        tcg_gen_qemu_st32(value, addr, context_to_mmu_index(s));
+        tcg_temp_free_i32(value);
+    }
+
+    if(a->w) {
+        /* writeback */
+        if(!a->p) {
+            tcg_gen_addi_i32(addr, addr, offset);
+        }
+        store_reg(s, a->rn, addr);
+    } else {
+        tcg_temp_free_i32(addr);
+    }
+}
+
+static TCGv_i32 memory_to_fp_sysreg(DisasContext *s, void *opaque, bool do_access)
+{
+    arg_vldr_vstr_sysreg *a = opaque;
+    uint32_t offset = a->imm;
+    TCGv_i32 addr;
+    TCGv_i32 value = 0;
+
+    if(!a->a) {
+        offset = -offset;
+    }
+
+    if(!do_access && !a->w) {
+        return 0;
+    }
+
+    addr = load_reg(s, a->rn);
+    if(a->p) {
+        tcg_gen_addi_i32(addr, addr, offset);
+    }
+
+    //  TODO: Add stack check (ViolatesSPLim), check that says if SP won't violate its boundaries after writeback
+
+    if(do_access) {
+        value = tcg_temp_new_i32();
+        tcg_gen_qemu_ld32u(value, addr, context_to_mmu_index(s));
+    }
+
+    if(a->w) {
+        /* writeback */
+        if(!a->p) {
+            tcg_gen_addi_i32(addr, addr, offset);
+        }
+        store_reg(s, a->rn, addr);
+    } else {
+        tcg_temp_free_i32(addr);
+    }
+    return value;
+}
+
+static int trans_vstr_sysreg(DisasContext *s, arg_vldr_vstr_sysreg *a)
+{
+    if(!arm_feature(env, ARM_FEATURE_V8_1M)) {
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+    if(a->rn == 15) {
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+    return gen_M_fp_sysreg_read(s, a->reg, fp_sysreg_to_memory, a);
+}
+
+static int trans_vldr_sysreg(DisasContext *s, arg_vldr_vstr_sysreg *a)
+{
+    if(!arm_feature(env, ARM_FEATURE_V8_1M)) {
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+    if(a->rn == 15) {
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+    return gen_M_fp_sysreg_write(s, a->reg, memory_to_fp_sysreg, a);
+}
+
+static int trans_vlstm_vlldm(DisasContext *s, arg_vlstm_vlldm *a)
+{
+    if(s->ns) {
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+
+    if(!a->low_regs_only) {
+        if(!(arm_feature(env, ARM_FEATURE_V8_1M))) {
+            return TRANS_STATUS_ILLEGAL_INSN;
+        }
+    }
+
+    /* If CONTROL_S.SFPA == 0 then treat this instruction as NOP */
+    TCGv_i32 sfpa = load_cpu_field(v7m.control[M_REG_COMMON]);
+    tcg_gen_andi_i32(sfpa, sfpa, FIELD_MASK(V7M_CONTROL, SFPA));
+    /* Skip instruction if needed */
+    tcg_gen_brcondi_i32(TCG_COND_EQ, sfpa, 0, gen_condlabel(s));
+    tcg_temp_free_i32(sfpa);
+
+    if(!s->vfp_enabled) {
+        gen_exception_insn(s, 4, EXCP_NOCP);
+        return TRANS_STATUS_SUCCESS;
+    }
+
+    TCGv_i32 rn = load_reg(s, a->rn);
+    if(a->is_vlldm) {
+        gen_helper_v8m_vlldm(cpu_env, rn);
+    } else {
+        gen_helper_v8m_vlstm(cpu_env, rn);
+    }
+    tcg_temp_free_i32(rn);
+
+    return TRANS_STATUS_SUCCESS;
+}
+
+static int trans_vscclrm(DisasContext *s, arg_vscclrm *a)
+{
+    if(s->ns) {
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+
+    if(!(arm_feature(env, ARM_FEATURE_MVE) || arm_feature(env, ARM_FEATURE_VFP))) {
+        /* Treat as NOP if neither MVE nor FPU is implemented */
+        return TRANS_STATUS_SUCCESS;
+    }
+
+    /*
+     * If FPCCR.ASPEN != 0 && CONTROL_S.SFPA == 0 then there is no
+     * active floating point context so we must NOP (without doing
+     * any lazy state preservation or the NOCP check).
+     */
+    TCGv_i32 aspen = load_cpu_field(v7m.fpccr[M_REG_S]);
+    TCGv_i32 sfpa = load_cpu_field(v7m.control[M_REG_COMMON]);
+    tcg_gen_andi_i32(aspen, aspen, FIELD_MASK(V7M_FPCCR, ASPEN));
+    tcg_gen_xori_i32(aspen, aspen, FIELD_MASK(V7M_FPCCR, ASPEN)); /* Inverts the check */
+    tcg_gen_andi_i32(sfpa, sfpa, FIELD_MASK(V7M_CONTROL, SFPA));
+    tcg_gen_or_i32(sfpa, sfpa, aspen);
+
+    /* Skip instruction if needed */
+    tcg_gen_brcondi_i32(TCG_COND_EQ, sfpa, 0, gen_condlabel(s));
+    tcg_temp_free_i32(aspen);
+    tcg_temp_free_i32(sfpa);
+
+    if(!s->vfp_enabled) {
+        gen_exception_insn(s, 4, EXCP_NOCP);
+        return TRANS_STATUS_SUCCESS;
+    }
+
+    gen_helper_fp_lsp(cpu_env);
+
+    /* T1 encoding */
+    uint32_t first_reg = a->vd;
+    uint32_t last_reg = first_reg + a->imm - 1;
+
+    if(a->size == DOUBLE_PRECISION) {
+        if(last_reg > 15) {
+            tlib_abort("We don't support more than 16 double floating point registers for Cortex-M");
+        }
+    } else {
+        if(last_reg > 31) {
+            tlib_abort("We don't support more than 32 single floating point registers for Cortex-M");
+        }
+    }
+
+    TCGv_i64 zero;
+
+    if(a->size == DOUBLE_PRECISION) {
+        zero = tcg_const_i64(0);
+    } else {
+        zero = tcg_const_i32(0);
+    }
+
+    for(uint32_t i = first_reg; i <= last_reg; ++i) {
+        if(a->size == DOUBLE_PRECISION) {
+            tcg_gen_st_i64(zero, cpu_env, vfp_reg_offset(a->size, i));
+        } else {
+            tcg_gen_st_i32(zero, cpu_env, vfp_reg_offset(a->size, i));
+        }
+    }
+
+    if(a->size == DOUBLE_PRECISION) {
+        tcg_temp_free_i64(zero);
+    } else {
+        tcg_temp_free_i32(zero);
+    }
+
+    /* Clear VPR */
+    store_cpu_field(tcg_const_i32(0), v7m.vpr);
+
+    return TRANS_STATUS_SUCCESS;
+}
 
 static bool do_2shift_vec(DisasContext *s, arg_2shift *a, MVEGenTwoOpShiftFn fn, bool negateshift, GVecGen2iFn vecfn)
 {
@@ -10093,6 +10936,8 @@ static bool do_2shift_vec(DisasContext *s, arg_2shift *a, MVEGenTwoOpShiftFn fn,
     if(!mve_eci_check(s)) {
         return TRANS_STATUS_SUCCESS;
     }
+
+    gen_helper_fp_lsp(cpu_env);
 
     /*
      * When we handle a right shift insn using a left-shift helper
@@ -10208,6 +11053,20 @@ DO_TRANS_2OP_SCALAR(vqadd_u_scalar, vqaddu_scalar)
 DO_TRANS_2OP_SCALAR(vqsub_s_scalar, vqsubs_scalar)
 DO_TRANS_2OP_SCALAR(vqsub_u_scalar, vqsubu_scalar)
 
+DO_TRANS_2OP_SCALAR(vqdmulh_scalar, vqdmulh_scalar)
+DO_TRANS_2OP_SCALAR(vqrdmulh_scalar, vqrdmulh_scalar)
+
+DO_TRANS_2OP_SCALAR(vqdmlah, vqdmlah)
+DO_TRANS_2OP_SCALAR(vqrdmlah, vqrdmlah)
+
+DO_TRANS_2OP_SCALAR(vqdmlash, vqdmlash)
+DO_TRANS_2OP_SCALAR(vqrdmlash, vqrdmlash)
+
+DO_TRANS_2OP_SCALAR(vbrsr, vbrsr)
+
+DO_TRANS_2OP_SCALAR(vmla, vmla)
+DO_TRANS_2OP_SCALAR(vmlas, vmlas)
+
 #undef DO_TRANS_2OP_FP_SCALAR
 #undef DO_TRANS_2OP_FP
 #undef DO_TRANS_2OP_SCALAR
@@ -10310,7 +11169,9 @@ static inline int trans_vpst(DisasContext *s, arg_vpst *a)
     }
 
     gen_helper_fp_lsp(cpu_env);
+
     gen_mve_vpst(s, a->mask);
+    mve_update_and_store_eci(s);
 
     return TRANS_STATUS_SUCCESS;
 }
@@ -10478,6 +11339,46 @@ DO_TRANS_V_MAXMIN_V_FP(vminnmv, vminnmv)
 DO_TRANS_V_MAXMIN_V_FP(vmaxnmav, vmaxnmav)
 DO_TRANS_V_MAXMIN_V_FP(vminnmav, vminnmav)
 
+static int do_vabav(DisasContext *s, arg_vabav *a, MVEGenVABAVFn *fn)
+{
+    /* Absolute difference accumulated across vector */
+    TCGv_ptr qn, qm;
+    TCGv_i32 rda;
+
+    if(!mve_check_qreg_bank(a->qm | a->qn) || !fn || a->rda == 13 || a->rda == 15) {
+        /* These Rda cases are UNPREDICTABLE */
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+    if(!mve_eci_check(s)) {
+        return TRANS_STATUS_SUCCESS;
+    }
+
+    gen_helper_fp_lsp(cpu_env);
+
+    qm = mve_qreg_ptr(a->qm);
+    qn = mve_qreg_ptr(a->qn);
+    rda = load_reg(s, a->rda);
+    fn(rda, cpu_env, qn, qm, rda);
+    store_reg(s, a->rda, rda);
+    mve_update_eci(s);
+    return TRANS_STATUS_SUCCESS;
+}
+
+#define DO_VABAV(INSN, FN)                                 \
+    static int trans_##INSN(DisasContext *s, arg_vabav *a) \
+    {                                                      \
+        static MVEGenVABAVFn *const fns[] = {              \
+            gen_helper_mve_##FN##b,                        \
+            gen_helper_mve_##FN##h,                        \
+            gen_helper_mve_##FN##w,                        \
+            NULL,                                          \
+        };                                                 \
+        return do_vabav(s, a, fns[a->size]);               \
+    }
+
+DO_VABAV(vabav_s, vabavs)
+DO_VABAV(vabav_u, vabavu)
+
 #define DO_TRANS_2OP_VEC(INSN, FN, VECFN)                 \
     static bool trans_##INSN(DisasContext *s, arg_2op *a) \
     {                                                     \
@@ -10497,6 +11398,8 @@ DO_TRANS_2OP(vsub, vsub)
 DO_TRANS_2OP(vmul, vmul)
 DO_TRANS_2OP(vhadd_s, vhadds)
 DO_TRANS_2OP(vhadd_u, vhaddu)
+DO_TRANS_2OP(vrhadd_s, vrhadds)
+DO_TRANS_2OP(vrhadd_u, vrhaddu)
 DO_TRANS_2OP(vhsub_s, vhsubs)
 DO_TRANS_2OP(vhsub_u, vhsubu)
 DO_TRANS_2OP(vcadd90, vcadd90)
@@ -10529,6 +11432,69 @@ DO_TRANS_2OP(vmull_bs, vmullbs)
 DO_TRANS_2OP(vmull_bu, vmullbu)
 DO_TRANS_2OP(vmull_ts, vmullts)
 DO_TRANS_2OP(vmull_tu, vmulltu)
+
+static int trans_vqdmullb(DisasContext *s, arg_2op *a)
+{
+    static MVEGenTwoOpFn *const fns[] = {
+        NULL,
+        gen_helper_mve_vqdmullbh,
+        gen_helper_mve_vqdmullbw,
+        NULL,
+    };
+    if(a->size == MO_32 && (a->qd == a->qm || a->qd == a->qn)) {
+        /* UNPREDICTABLE; we choose to undef */
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+    return do_2op(s, a, fns[a->size]);
+}
+
+static int trans_vqdmullt(DisasContext *s, arg_2op *a)
+{
+    static MVEGenTwoOpFn *const fns[] = {
+        NULL,
+        gen_helper_mve_vqdmullth,
+        gen_helper_mve_vqdmulltw,
+        NULL,
+    };
+    if(a->size == MO_32 && (a->qd == a->qm || a->qd == a->qn)) {
+        /* UNPREDICTABLE; we choose to undef */
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+    return do_2op(s, a, fns[a->size]);
+}
+
+static int trans_vqdmullb_scalar(DisasContext *s, arg_2scalar *a)
+{
+    static MVEGenTwoOpScalarFn *const fns[] = {
+        NULL,
+        gen_helper_mve_vqdmullb_scalarh,
+        gen_helper_mve_vqdmullb_scalarw,
+        NULL,
+    };
+    if(a->qd == a->qn && a->size == MO_32) {
+        /* UNPREDICTABLE; we choose to undef */
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+    return do_2op_scalar(s, a, fns[a->size]);
+}
+
+static int trans_vqdmullt_scalar(DisasContext *s, arg_2scalar *a)
+{
+    static MVEGenTwoOpScalarFn *const fns[] = {
+        NULL,
+        gen_helper_mve_vqdmullt_scalarh,
+        gen_helper_mve_vqdmullt_scalarw,
+        NULL,
+    };
+    if(a->qd == a->qn && a->size == MO_32) {
+        /* UNPREDICTABLE; we choose to undef */
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+    return do_2op_scalar(s, a, fns[a->size]);
+}
+
+DO_TRANS_2OP(vqdmulh, vqdmulh)
+DO_TRANS_2OP(vqrdmulh, vqrdmulh)
 
 static bool trans_vmullp_b(DisasContext *s, arg_2op *a)
 {
@@ -10604,6 +11570,8 @@ static bool do_2shift_scalar(DisasContext *s, arg_shl_scalar *a, MVEGenTwoOpShif
         return TRANS_STATUS_SUCCESS;
     }
 
+    gen_helper_fp_lsp(cpu_env);
+
     qda = mve_qreg_ptr(a->qda);
     rm = load_reg(s, a->rm);
     fn(cpu_env, qda, qda, rm);
@@ -10634,7 +11602,7 @@ DO_TRANS_2SHIFT_SCALAR(vqshl_u_scalar, vqshli_u)
 DO_TRANS_2SHIFT_SCALAR(vqrshl_s_scalar, vqrshli_s)
 DO_TRANS_2SHIFT_SCALAR(vqrshl_u_scalar, vqrshli_u)
 
-#define DO_TRANS_VSHLL(INSN, FN)                               \
+#define DO_TRANS_2SHIFT_N(INSN, FN)                            \
     static bool trans_##INSN(DisasContext *s, arg_2shift *a)   \
     {                                                          \
         static MVEGenTwoOpShiftFn *const fns[] = {             \
@@ -10644,10 +11612,30 @@ DO_TRANS_2SHIFT_SCALAR(vqrshl_u_scalar, vqrshli_u)
         return do_2shift_vec(s, a, fns[a->size], false, NULL); \
     }
 
-DO_TRANS_VSHLL(vshll_bs, vshllbs)
-DO_TRANS_VSHLL(vshll_bu, vshllbu)
-DO_TRANS_VSHLL(vshll_ts, vshllts)
-DO_TRANS_VSHLL(vshll_tu, vshlltu)
+DO_TRANS_2SHIFT_N(vshll_bs, vshllbs)
+DO_TRANS_2SHIFT_N(vshll_bu, vshllbu)
+DO_TRANS_2SHIFT_N(vshll_ts, vshllts)
+DO_TRANS_2SHIFT_N(vshll_tu, vshlltu)
+
+DO_TRANS_2SHIFT_N(vshrnb, vshrnb)
+DO_TRANS_2SHIFT_N(vshrnt, vshrnt)
+DO_TRANS_2SHIFT_N(vrshrnb, vrshrnb)
+DO_TRANS_2SHIFT_N(vrshrnt, vrshrnt)
+
+DO_TRANS_2SHIFT_N(vqrshrnb_s, vqrshrnb_s)
+DO_TRANS_2SHIFT_N(vqrshrnt_s, vqrshrnt_s)
+DO_TRANS_2SHIFT_N(vqrshrnb_u, vqrshrnb_u)
+DO_TRANS_2SHIFT_N(vqrshrnt_u, vqrshrnt_u)
+
+DO_TRANS_2SHIFT_N(vqrshrunb, vqrshrunb)
+DO_TRANS_2SHIFT_N(vqrshrunt, vqrshrunt)
+
+DO_TRANS_2SHIFT_N(vqshrnb_s, vqshrnb_s)
+DO_TRANS_2SHIFT_N(vqshrnt_s, vqshrnt_s)
+DO_TRANS_2SHIFT_N(vqshrnb_u, vqshrnb_u)
+DO_TRANS_2SHIFT_N(vqshrnt_u, vqshrnt_u)
+DO_TRANS_2SHIFT_N(vqshrunb, vqshrunb)
+DO_TRANS_2SHIFT_N(vqshrunt, vqshrunt)
 
 static int trans_vpsel(DisasContext *s, arg_2op *a)
 {
@@ -10666,6 +11654,8 @@ static int do_1op_vec(DisasContext *s, arg_1op *a, MVEGenOneOpFn fn, GVecGen2Fn 
     if(!mve_eci_check(s)) {
         return TRANS_STATUS_SUCCESS;
     }
+
+    gen_helper_fp_lsp(cpu_env);
 
     if(vecfn && mve_no_predication(s)) {
         vecfn(a->size, mve_qreg_offset(a->qd), mve_qreg_offset(a->qm), 16, 16);
@@ -10698,6 +11688,8 @@ DO_1OP(vclz, vclz)
 DO_1OP(vcls, vcls)
 DO_1OP_VEC(vabs, vabs, tcg_gen_gvec_abs)
 DO_1OP_VEC(vneg, vneg, tcg_gen_gvec_neg)
+DO_1OP(vqabs, vqabs)
+DO_1OP(vqneg, vqneg)
 
 /*
  * For simple float/int conversions we use the fixed-point
@@ -10731,6 +11723,43 @@ DO_VCVT(vcvt_fs, vcvt_hs, vcvt_fs)
 DO_VCVT(vcvt_fu, vcvt_hu, vcvt_fu)
 
 #undef DO_VCVT
+
+#define DO_TRANS_RMODE_ROUNDING(INSN, HELPER, RMODE)                  \
+    static void gen_##INSN##s(TCGv_ptr env, TCGv_ptr qd, TCGv_ptr qm) \
+    {                                                                 \
+        TCGv_i32 rmode = tcg_const_i32(arm_rmode_to_sf(RMODE));       \
+        gen_helper_mve_##HELPER##_rm_s(env, qd, qm, rmode);           \
+        tcg_temp_free_i32(rmode);                                     \
+    }                                                                 \
+    static int trans_##INSN(DisasContext *s, arg_1op *a)              \
+    {                                                                 \
+        static MVEGenOneOpFn *const fns[] = {                         \
+            NULL,                                                     \
+            NULL, /* We don't support half-precision rounding */      \
+            gen_##INSN##s,                                            \
+            NULL,                                                     \
+        };                                                            \
+        return do_1op_vec(s, a, fns[a->size], NULL);                  \
+    }
+
+DO_TRANS_RMODE_ROUNDING(vcvtas, vcvt_s, FPROUNDING_TIEAWAY)
+DO_TRANS_RMODE_ROUNDING(vcvtau, vcvt_u, FPROUNDING_TIEAWAY)
+DO_TRANS_RMODE_ROUNDING(vcvtns, vcvt_s, FPROUNDING_TIEEVEN)
+DO_TRANS_RMODE_ROUNDING(vcvtnu, vcvt_u, FPROUNDING_TIEEVEN)
+DO_TRANS_RMODE_ROUNDING(vcvtps, vcvt_s, FPROUNDING_POSINF)
+DO_TRANS_RMODE_ROUNDING(vcvtpu, vcvt_u, FPROUNDING_POSINF)
+DO_TRANS_RMODE_ROUNDING(vcvtms, vcvt_s, FPROUNDING_NEGINF)
+DO_TRANS_RMODE_ROUNDING(vcvtmu, vcvt_u, FPROUNDING_NEGINF)
+
+DO_TRANS_RMODE_ROUNDING(vrintn, vrint, FPROUNDING_TIEEVEN)
+DO_TRANS_RMODE_ROUNDING(vrinta, vrint, FPROUNDING_TIEAWAY)
+DO_TRANS_RMODE_ROUNDING(vrintz, vrint, FPROUNDING_ZERO)
+DO_TRANS_RMODE_ROUNDING(vrintm, vrint, FPROUNDING_NEGINF)
+DO_TRANS_RMODE_ROUNDING(vrintp, vrint, FPROUNDING_POSINF)
+
+DO_TRANS_RMODE_ROUNDING(vrintx, vrintx, FPROUNDING_TIEEVEN)
+
+#undef DO_TRANS_RMODE_ROUNDING
 
 static int trans_vfabs(DisasContext *s, arg_1op *a)
 {
@@ -10831,6 +11860,8 @@ static bool do_1imm(DisasContext *s, arg_1imm *a, MVEGenOneOpImmFn *fn, GVecGen2
         return TRANS_STATUS_SUCCESS;
     }
 
+    gen_helper_fp_lsp(cpu_env);
+
     imm = decode_simd_immediate(a->imm, a->cmode, a->op);
 
     if(vecfn && mve_no_predication(s)) {
@@ -10927,6 +11958,8 @@ static bool trans_vmov_to_2gp(DisasContext *s, arg_vmov_2gp *a)
         return TRANS_STATUS_SUCCESS;
     }
 
+    gen_helper_fp_lsp(cpu_env);
+
     /* Convert Qreg index to Dreg for read_neon_element32() etc */
     vd = a->qd * 2;
 
@@ -10967,6 +12000,8 @@ static bool trans_vmov_from_2gp(DisasContext *s, arg_vmov_2gp *a)
     if(!mve_eci_check(s)) {
         return TRANS_STATUS_SUCCESS;
     }
+
+    gen_helper_fp_lsp(cpu_env);
 
     /* Convert Qreg idx to Dreg for read_neon_element32() etc */
     vd = a->qd * 2;
@@ -11030,6 +12065,8 @@ static bool trans_vmov_between_gp_vec(DisasContext *s, arg_vmov_gp *a, bool from
         return TRANS_STATUS_ILLEGAL_INSN;
     }
 
+    gen_helper_fp_lsp(cpu_env);
+
     int beat = (a->h << 1) | (a->op1 & 1);
     int vd = a->qn * 2 + beat / 2;
     int neon_index;
@@ -11080,21 +12117,6 @@ static bool trans_vmov_between_gp_vec(DisasContext *s, arg_vmov_gp *a, bool from
     return TRANS_STATUS_SUCCESS;
 }
 
-#define DO_2OP_SCALAR(INSN, FN)                               \
-    static bool trans_##INSN(DisasContext *s, arg_2scalar *a) \
-    {                                                         \
-        static MVEGenTwoOpScalarFn *const fns[] = {           \
-            gen_helper_mve_##FN##b,                           \
-            gen_helper_mve_##FN##h,                           \
-            gen_helper_mve_##FN##w,                           \
-            NULL,                                             \
-        };                                                    \
-        return do_2op_scalar(s, a, fns[a->size]);             \
-    }
-
-DO_2OP_SCALAR(vmla, vmla)
-DO_2OP_SCALAR(vmlas, vmlas)
-
 static bool mve_skip_first_beat(DisasContext *s)
 {
     /* Return true if PSR.ECI says we must skip the first beat of this insn */
@@ -11130,6 +12152,8 @@ static int do_long_dual_acc(DisasContext *s, arg_vmlaldav *a, MVEGenLongDualAccO
     if(!mve_eci_check(s)) {
         return TRANS_STATUS_SUCCESS;
     }
+
+    gen_helper_fp_lsp(cpu_env);
 
     qn = mve_qreg_ptr(a->qn);
     qm = mve_qreg_ptr(a->qm);
@@ -11168,6 +12192,43 @@ static int do_long_dual_acc(DisasContext *s, arg_vmlaldav *a, MVEGenLongDualAccO
 
     mve_update_eci(s);
     return TRANS_STATUS_SUCCESS;
+}
+
+/*
+ * VADC and VSBC: these perform an add-with-carry or subtract-with-carry
+ * of the 32-bit elements in each lane of the input vectors, where the
+ * carry-out of each add is the carry-in of the next.  The initial carry
+ * input is either fixed (0 for VADCI, 1 for VSBCI) or is from FPSCR.C
+ * (for VADC and VSBC); the carry out at the end is written back to FPSCR.C.
+ * These insns are subject to beat-wise execution.  Partial execution
+ * of an I=1 (initial carry input fixed) insn which does not
+ * execute the first beat must start with the current FPSCR.NZCV
+ * value, not the fixed constant input.
+ */
+static int trans_vadc(DisasContext *s, arg_2op *a)
+{
+    return do_2op(s, a, gen_helper_mve_vadc);
+}
+
+static int trans_vadci(DisasContext *s, arg_2op *a)
+{
+    if(mve_skip_first_beat(s)) {
+        return trans_vadc(s, a);
+    }
+    return do_2op(s, a, gen_helper_mve_vadci);
+}
+
+static int trans_vsbc(DisasContext *s, arg_2op *a)
+{
+    return do_2op(s, a, gen_helper_mve_vsbc);
+}
+
+static int trans_vsbci(DisasContext *s, arg_2op *a)
+{
+    if(mve_skip_first_beat(s)) {
+        return trans_vsbc(s, a);
+    }
+    return do_2op(s, a, gen_helper_mve_vsbci);
 }
 
 static int trans_vmlaldav_s(DisasContext *s, arg_vmlaldav *a)
@@ -11243,6 +12304,8 @@ static int do_dual_acc(DisasContext *s, arg_vmladav *a, MVEGenDualAccOpFn *fn)
         return TRANS_STATUS_SUCCESS;
     }
 
+    gen_helper_fp_lsp(cpu_env);
+
     qn = mve_qreg_ptr(a->qn);
     qm = mve_qreg_ptr(a->qm);
 
@@ -11316,6 +12379,8 @@ static int trans_vaddv(DisasContext *s, arg_vaddv *a)
         return TRANS_STATUS_SUCCESS;
     }
 
+    gen_helper_fp_lsp(cpu_env);
+
     /*
      * This insn is subject to beat-wise execution. Partial execution
      * of an A=0 (no-accumulate) insn which does not execute the first
@@ -11364,6 +12429,8 @@ static int trans_vaddlv(DisasContext *s, arg_vaddv *a)
     if(!mve_eci_check(s)) {
         return TRANS_STATUS_SUCCESS;
     }
+
+    gen_helper_fp_lsp(cpu_env);
 
     /*
      * This insn is subject to beat-wise execution. Partial execution
@@ -11417,6 +12484,20 @@ DO_TRANS_LOGIC(vbic, gen_helper_mve_vbic, tcg_gen_gvec_andc)
 DO_TRANS_LOGIC(vorr, gen_helper_mve_vorr, tcg_gen_gvec_or)
 DO_TRANS_LOGIC(vorn, gen_helper_mve_vorn, tcg_gen_gvec_orc)
 DO_TRANS_LOGIC(veor, gen_helper_mve_veor, tcg_gen_gvec_xor)
+
+static void gen_mve_sqshl(TCGv_i64 r, TCGv_i64 n, int32_t shift)
+{
+    TCGv_i32 tcg_shift = tcg_const_i32(shift);
+    gen_helper_mve_sqshl(r, cpu_env, n, tcg_shift);
+    tcg_temp_free_i32(tcg_shift);
+}
+
+static void gen_mve_uqshl(TCGv_i64 r, TCGv_i64 n, int32_t shift)
+{
+    TCGv_i32 tcg_shift = tcg_const_i32(shift);
+    gen_helper_mve_uqshl(r, cpu_env, n, tcg_shift);
+    tcg_temp_free_i32(tcg_shift);
+}
 
 static void gen_mve_sqshll(TCGv_i64 r, TCGv_i64 n, int64_t shift)
 {
@@ -11480,13 +12561,49 @@ static bool trans_vqrdmlsdh(DisasContext *s, arg_vqdmladh *a)
     return do_2op_vec(s, &arg, fns[a->size][a->x], NULL);
 }
 
+static bool trans_vshlc(DisasContext *s, arg_vshlc *a)
+{
+    /*
+     * Whole Vector Left Shift with Carry. The carry is taken
+     * from a general purpose register and written back there.
+     * An immediate of 0 means "shift by 32".
+     */
+    TCGv_ptr qd;
+    TCGv_i32 rdm;
+
+    if(!mve_check_qreg_bank(a->qd)) {
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+
+    if(a->rdm == 13 || a->rdm == 15) {
+        /* CONSTRAINED UNPREDICTABLE: we UNDEF */
+        return TRANS_STATUS_ILLEGAL_INSN;
+    }
+
+    if(!mve_eci_check(s)) {
+        return TRANS_STATUS_SUCCESS;
+    }
+
+    gen_helper_fp_lsp(cpu_env);
+
+    qd = mve_qreg_ptr(a->qd);
+    rdm = load_reg(s, a->rdm);
+    TCGv_i32 imm = tcg_const_i32(a->imm);
+    gen_helper_mve_vshlc(rdm, cpu_env, qd, rdm, imm);
+    tcg_temp_free_i32(imm);
+    store_reg(s, a->rdm, rdm);
+    tcg_temp_free_ptr(qd);
+    mve_update_eci(s);
+    return TRANS_STATUS_SUCCESS;
+}
+
 #endif /* TARGET_PROTO_ARM_M */
 
 /* Translate a 32-bit thumb instruction.  Returns nonzero if the instruction
    is not legal.  */
-static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
+static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint32_t insn)
 {
-    uint32_t insn, imm, shift, offset;
+    uint32_t imm, shift, offset;
     uint32_t rd, rn, rm, rs;
     TCGv tmp;
     TCGv tmp2;
@@ -11494,7 +12611,6 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
     TCGv addr;
     TCGv_i64 tmp64;
     int op;
-    int op1, op4;
     int sz;
     int shiftop;
     int conds;
@@ -11504,11 +12620,11 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
     if(!arm_feature(env, ARM_FEATURE_THUMB2)) {
         /* Thumb-1 cores may need to treat bl and blx as a pair of
            16-bit instructions to get correct prefetch abort behavior.  */
-        insn = insn_hw1;
-        if((insn & (1 << 12)) == 0) {
+        uint16_t insn_hw1 = insn >> 16;
+        if((insn_hw1 & (1 << 12)) == 0) {
             ARCH(5);
             /* Second half of blx.  */
-            offset = ((insn & 0x7ff) << 1);
+            offset = ((insn_hw1 & 0x7ff) << 1);
             tmp = load_reg(s, 14);
             tcg_gen_addi_i32(tmp, tmp, offset);
             tcg_gen_andi_i32(tmp, tmp, 0xfffffffc);
@@ -11517,12 +12633,12 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
             tcg_gen_movi_i32(tmp2, s->base.pc | 1);
             store_reg(s, 14, tmp2);
             /* Branch with link - new stack frame */
-            gen_bx(s, tmp, STACK_FRAME_ADD);
+            gen_bx(s, tmp, STACK_FRAME_ADD, false);
             return 0;
         }
-        if(insn & (1 << 11)) {
+        if(insn_hw1 & (1 << 11)) {
             /* Second half of bl.  */
-            offset = ((insn & 0x7ff) << 1) | 1;
+            offset = ((insn_hw1 & 0x7ff) << 1) | 1;
             tmp = load_reg(s, 14);
             tcg_gen_addi_i32(tmp, tmp, offset);
 
@@ -11530,14 +12646,14 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
             tcg_gen_movi_i32(tmp2, s->base.pc | 1);
             store_reg(s, 14, tmp2);
             /* Branch with link - new stack frame */
-            gen_bx(s, tmp, STACK_FRAME_ADD);
+            gen_bx(s, tmp, STACK_FRAME_ADD, false);
             return 0;
         }
         if((s->base.pc & ~TARGET_PAGE_MASK) == 0) {
             /* Instruction spans a page boundary.  Implement it as two
                16-bit instructions in case the second half causes an
                prefetch abort.  */
-            offset = ((int32_t)insn << 21) >> 9;
+            offset = ((int32_t)insn_hw1 << 21) >> 9;
             tcg_gen_movi_i32(cpu_R[14], s->base.pc + 2 + offset);
             return 0;
         }
@@ -11545,9 +12661,7 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
     }
 #endif
 
-    insn = lduw_code(s->base.pc);
     s->base.pc += 2;
-    insn |= (uint32_t)insn_hw1 << 16;
 
     if((insn & 0xf800e800) != 0xf000e800) {
         ARCH(6T2);
@@ -11569,10 +12683,11 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
             if(insn & (1 << 22)) {
                 /* Other load/store, table branch.  */
 #ifdef TARGET_PROTO_ARM_M
-                if(insn == 0xe97fe97f) {
+                if(is_insn_sg(insn)) {
                     /* Secure Gateway */
                     gen_sync_pc(s);
                     gen_helper_v8m_sg(cpu_env);
+                    s->base.is_jmp = DISAS_UPDATE;
                 } else if(insn & 0x01200000) {
 #else
                 //  This line is duplicated to satisfy the formatter
@@ -11845,7 +12960,7 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                             tmp = gen_ld32(addr, context_to_mmu_index(s));
                             if(i == 15) {
                                 /* pop - loading PC form stack */
-                                gen_bx(s, tmp, STACK_FRAME_POP);
+                                gen_bx(s, tmp, STACK_FRAME_POP, true);
                             } else if(i == rn) {
                                 loaded_var = tmp;
                                 loaded_base = 1;
@@ -11882,7 +12997,7 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
             op = (insn >> 21) & 0xf;
             shiftop = (insn >> 4) & 3;
             shift = ((insn >> 6) & 3) | ((insn >> 10) & 0x1c);
-            conds = (insn & (1 << 20)) != 0;
+            conds = (insn >> 20) & 1;
             logic_cc = (conds && thumb2_logic_op(op));
 
             if(op == 2) {
@@ -11890,7 +13005,7 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                 uint8_t op0 = (insn >> 15) & 0x1;
                 uint8_t op1 = (insn >> 12) & 0x3;
 
-                if(op0 == 0 && rm != 0xd && rm != 0xf) {
+                if(op0 == 0 && (conds == 0 || rm != 0xd) && rm != 0xf) {
                     tmp = load_reg(s, rn);
                     tmp2 = load_reg(s, rm);
                     gen_arm_shift_im(tmp2, shiftop, shift, logic_cc);
@@ -11919,7 +13034,13 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                     int end_label = gen_new_label();
 
                     gen_test_cc(fcond, cond_true_label);
-                    tmp2 = load_reg(s, rm);
+
+                    /* In CSEL/CSINC/CSINV/CSNEG, register field 0b1111 means "zero", not PC */
+                    if(rm == 0xf) {
+                        tmp2 = tcg_const_i32(0);
+                    } else {
+                        tmp2 = load_reg(s, rm);
+                    }
 
                     switch(op1) {
                         case 0:
@@ -11947,58 +13068,131 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                     tcg_gen_br(end_label);
                     gen_set_label(cond_true_label);
 
-                    tmp = load_reg(s, rn);
+                    /* In CSEL/CSINC/CSINV/CSNEG, register field 0b1111 means "zero", not PC */
+                    if(rn == 0xf) {
+                        tmp = tcg_const_i32(0);
+                    } else {
+                        tmp = load_reg(s, rn);
+                    }
                     store_reg(s, rd, tmp);
                     gen_set_label(end_label);
                 } else {
 #ifdef TARGET_PROTO_ARM_M
-                    if(is_insn_asrl_imm(insn)) {
-                        ARCH(MVE);
-                        arg_mve_shl_ri args;
-                        extract_mve_shl_ri(s, &args, insn);
-                        return do_mve_shl_ri(s, &args, tcg_gen_sari_i64);
-                    }
-                    if(is_insn_lsll_imm(insn)) {
-                        ARCH(MVE);
-                        arg_mve_shl_ri args;
-                        extract_mve_shl_ri(s, &args, insn);
-                        return do_mve_shl_ri(s, &args, tcg_gen_shli_i64);
-                    }
-                    if(is_insn_lsrl_imm(insn)) {
-                        ARCH(MVE);
-                        arg_mve_shl_ri args;
-                        extract_mve_shl_ri(s, &args, insn);
-                        return do_mve_shl_ri(s, &args, tcg_gen_shri_i64);
-                    }
-                    if(is_insn_sqshll_imm(insn)) {
-                        ARCH(MVE);
-                        arg_mve_shl_ri args;
-                        extract_mve_shl_ri(s, &args, insn);
-                        return do_mve_shl_ri(s, &args, gen_mve_sqshll);
-                    }
-                    if(is_insn_uqshll_imm(insn)) {
-                        ARCH(MVE);
-                        arg_mve_shl_ri args;
-                        extract_mve_shl_ri(s, &args, insn);
-                        return do_mve_shl_ri(s, &args, gen_mve_uqshll);
-                    }
-                    if(is_insn_srshrl_imm(insn)) {
-                        ARCH(MVE);
-                        arg_mve_shl_ri args;
-                        extract_mve_shl_ri(s, &args, insn);
-                        return do_mve_shl_ri(s, &args, gen_srshr64_i64);
-                    }
-                    if(is_insn_urshrl_imm(insn)) {
-                        ARCH(MVE);
-                        arg_mve_shl_ri args;
-                        extract_mve_shl_ri(s, &args, insn);
-                        return do_mve_shl_ri(s, &args, gen_urshr64_i64);
+                    if(arm_feature(env, ARM_FEATURE_V8_1M)) {
+                        if(is_insn_asrl_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_ri args;
+                            extract_mve_shl_ri(s, &args, insn);
+                            return do_mve_shl_ri(s, &args, tcg_gen_sari_i64);
+                        }
+                        if(is_insn_lsll_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_ri args;
+                            extract_mve_shl_ri(s, &args, insn);
+                            return do_mve_shl_ri(s, &args, tcg_gen_shli_i64);
+                        }
+                        if(is_insn_lsrl_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_ri args;
+                            extract_mve_shl_ri(s, &args, insn);
+                            return do_mve_shl_ri(s, &args, tcg_gen_shri_i64);
+                        }
+                        if(is_insn_sqshl_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_sh_i args;
+                            extract_mve_sh_i(s, &args, insn);
+                            return do_mve_sh_i(s, &args, gen_mve_sqshl);
+                        }
+                        if(is_insn_uqshl_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_sh_i args;
+                            extract_mve_sh_i(s, &args, insn);
+                            return do_mve_sh_i(s, &args, gen_mve_uqshl);
+                        }
+                        if(is_insn_srshr_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_sh_i args;
+                            extract_mve_sh_i(s, &args, insn);
+                            return do_mve_sh_i(s, &args, gen_srshr32_i32);
+                        }
+                        if(is_insn_urshr_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_sh_i args;
+                            extract_mve_sh_i(s, &args, insn);
+                            return do_mve_sh_i(s, &args, gen_urshr32_i32);
+                        }
+                        if(is_insn_sqshll_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_ri args;
+                            extract_mve_shl_ri(s, &args, insn);
+                            return do_mve_shl_ri(s, &args, gen_mve_sqshll);
+                        }
+                        if(is_insn_uqshll_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_ri args;
+                            extract_mve_shl_ri(s, &args, insn);
+                            return do_mve_shl_ri(s, &args, gen_mve_uqshll);
+                        }
+                        if(is_insn_srshrl_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_ri args;
+                            extract_mve_shl_ri(s, &args, insn);
+                            return do_mve_shl_ri(s, &args, gen_srshr64_i64);
+                        }
+                        if(is_insn_urshrl_imm(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_ri args;
+                            extract_mve_shl_ri(s, &args, insn);
+                            return do_mve_shl_ri(s, &args, gen_urshr64_i64);
+                        }
+                        if(is_insn_sqrshr_reg(insn)) {
+                            ARCH(MVE);
+                            arg_mve_sh_rr args;
+                            extract_mve_sh_rr(s, &args, insn);
+                            return do_mve_sh_rr(s, &args, gen_helper_mve_sqrshr);
+                        }
+                        if(is_insn_uqrshl_reg(insn)) {
+                            ARCH(MVE);
+                            arg_mve_sh_rr args;
+                            extract_mve_sh_rr(s, &args, insn);
+                            return do_mve_sh_rr(s, &args, gen_helper_mve_uqrshl);
+                        }
+                        if(is_insn_asrl_reg(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_rr args;
+                            extract_mve_shl_rr(s, &args, insn);
+                            return do_mve_shl_rr(s, &args, gen_helper_mve_sshrl);
+                        }
+                        if(is_insn_lsll_reg(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_rr args;
+                            extract_mve_shl_rr(s, &args, insn);
+                            return do_mve_shl_rr(s, &args, gen_helper_mve_ushll);
+                        }
+                        if(is_insn_sqrshrl(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_rr args;
+                            extract_mve_shl_rr(s, &args, insn);
+                            bool saturate_48 = !!extract32(insn, 7, 1);
+                            if(saturate_48) {
+                                return do_mve_shl_rr(s, &args, gen_helper_mve_sqrshrl48);
+                            } else {
+                                return do_mve_shl_rr(s, &args, gen_helper_mve_sqrshrl);
+                            }
+                        }
+                        if(is_insn_uqrshll(insn)) {
+                            ARCH(MVE);
+                            arg_mve_shl_rr args;
+                            extract_mve_shl_rr(s, &args, insn);
+                            bool saturate_48 = !!extract32(insn, 7, 1);
+                            if(saturate_48) {
+                                return do_mve_shl_rr(s, &args, gen_helper_mve_uqrshll48);
+                            } else {
+                                return do_mve_shl_rr(s, &args, gen_helper_mve_uqrshll);
+                            }
+                        }
                     }
 #endif
-
-                    //  TODO: The following ARMv8.1-M MVE extension instructions should be handled here:
-                    //  SQSHL
-                    //  SRSHR, UQSHL, URSHR, SQRSHR, SQRSHRL, UQRSHL, UQRSHLL
                     goto illegal_op;
                 }
             } else {
@@ -12281,9 +13475,9 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                             goto illegal_op;
                         }
                         if(op & 0x20) {
-                            gen_helper_udiv(tmp, tmp, tmp2);
+                            gen_helper_udiv(tmp, cpu_env, tmp, tmp2);
                         } else {
-                            gen_helper_sdiv(tmp, tmp, tmp2);
+                            gen_helper_sdiv(tmp, cpu_env, tmp, tmp2);
                         }
                         tcg_temp_free_i32(tmp2);
                         store_reg(s, rd, tmp);
@@ -12347,20 +13541,66 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                7, 15 are MCR/MRC T1,T2
              */
 
-            op1 = (insn >> 21) & 0xf;
-            op4 = (insn >> 6) & 0x7;
-
 #ifdef TARGET_PROTO_ARM_M
+            if(is_insn_vmsr_vmrs(insn)) {
+                arg_vmsr_vmrs a;
+                mve_extract_vmsr_vmrs(&a, insn);
+                return trans_vmsr_vmrs(s, &a);
+            }
             if(arm_feature(env, ARM_FEATURE_V8)) {
+
+                if(is_insn_vldr_vstr_sysreg(insn)) {
+                    arg_vldr_vstr_sysreg a;
+                    mve_extract_vldr_vstr_sysreg(&a, insn);
+
+                    bool load = extract32(insn, 20, 1) == 1;
+                    if(load) {
+                        return trans_vldr_sysreg(s, &a);
+                    } else {
+                        return trans_vstr_sysreg(s, &a);
+                    }
+                }
+                if(is_insn_vlstm_vlldm(insn)) {
+                    arg_vlstm_vlldm a;
+                    mve_extract_vlstm_vlldm(&a, insn);
+                    return trans_vlstm_vlldm(s, &a);
+                }
+                if(is_insn_vscclrm(insn)) {
+                    ARCH(8_1M);
+                    arg_vscclrm a;
+                    mve_extract_vscclrm(&a, insn);
+                    return trans_vscclrm(s, &a);
+                }
+
+                if(!check_coproc_enabled(s, insn)) {
+                    /* Execution of the instruction generated NOCP, finish translation of it */
+                    return TRANS_STATUS_SUCCESS;
+                }
+                /* Execution of the instruction didn't generate NOCP, continue to decode the instruction properly */
+
                 if(is_insn_vld4(insn)) {
                     ARCH(MVE);
-                    return trans_vld4(s, insn);
+                    arg_vldst_il a;
+                    mve_extract_vldst_il(&a, insn);
+                    return trans_vld4(s, &a);
                 }
                 if(is_insn_vld2(insn)) {
                     ARCH(MVE);
                     arg_vldst_il a;
-                    extract_arg_vldst_il(&a, insn);
+                    mve_extract_vldst_il(&a, insn);
                     return trans_vld2(s, &a);
+                }
+                if(is_insn_vst4(insn)) {
+                    ARCH(MVE);
+                    arg_vldst_il a;
+                    mve_extract_vldst_il(&a, insn);
+                    return trans_vst4(s, &a);
+                }
+                if(is_insn_vst2(insn)) {
+                    ARCH(MVE);
+                    arg_vldst_il a;
+                    mve_extract_vldst_il(&a, insn);
+                    return trans_vst2(s, &a);
                 }
                 /* Vector load/store (widening loads/narrowing stores) (encoding T1 & T2) */
                 if(is_insn_vldr_vstr_widening(insn)) {
@@ -12804,9 +14044,8 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                         case 1:
                         case 2:
                         case 3:
-                            tlib_abortf("VCVT between float and fixed-point not implemented for half-precision, opcode: %x",
-                                        insn);
-                            return TRANS_STATUS_ILLEGAL_INSN;
+                            abort_on_half_prec(insn, HALF_PRECISION, "VCVT between float and fixed-point");
+                            __builtin_unreachable();
                         case 4:
                             return trans_vcvt_sf_fixed(s, &a);
                         case 5:
@@ -12823,10 +14062,8 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                     ARCH(MVE);
                     arg_1op a;
                     mve_extract_1op(&a, insn);
-                    if(a.size == 1) {
-                        tlib_abortf("VCVT between float and integer not implemented for half-precision, opcode: %x", insn);
-                        return TRANS_STATUS_ILLEGAL_INSN;
-                    }
+                    abort_on_half_prec(insn, a.size, "VCVT between float and integer");
+
                     uint32_t op = extract32(insn, 7, 2);
                     switch(op) {
                         //  vcvt_<from><to>, s = signed int, u = unsigned int, f = float
@@ -12838,6 +14075,53 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                             return trans_vcvt_fs(s, &a);
                         case 3:
                             return trans_vcvt_fu(s, &a);
+                        default:
+                            g_assert_not_reached();
+                    }
+                }
+                if(is_insn_vcvt_fp(insn)) {
+                    ARCH(MVE);
+                    arg_1op a;
+                    mve_extract_1op(&a, insn);
+                    abort_on_half_prec(insn, a.size, "VCVT (floating-point)");
+                    uint32_t rounding_mode = extract32(insn, 8, 2);
+                    bool is_unsigned = !!extract32(insn, 7, 1);
+                    switch(rounding_mode) {
+                        case 0:
+                            return is_unsigned ? trans_vcvtau(s, &a) : trans_vcvtas(s, &a);
+                        case 1:
+                            return is_unsigned ? trans_vcvtnu(s, &a) : trans_vcvtns(s, &a);
+                        case 2:
+                            return is_unsigned ? trans_vcvtpu(s, &a) : trans_vcvtps(s, &a);
+                        case 3:
+                            return is_unsigned ? trans_vcvtmu(s, &a) : trans_vcvtms(s, &a);
+                        default:
+                            g_assert_not_reached();
+                    }
+                }
+                if(is_insn_vrint_fp(insn)) {
+                    ARCH(MVE);
+                    arg_1op a;
+                    mve_extract_1op(&a, insn);
+                    abort_on_half_prec(insn, a.size, "VRINT (floating-point)");
+                    uint32_t op = extract32(insn, 7, 3);
+                    switch(op) {
+                        case 0:
+                            return trans_vrintn(s, &a);
+                        case 1:
+                            return trans_vrintx(s, &a);
+                        case 2:
+                            return trans_vrinta(s, &a);
+                        case 3:
+                            return trans_vrintz(s, &a);
+                        case 5:
+                            return trans_vrintm(s, &a);
+                        case 7:
+                            return trans_vrintp(s, &a);
+                        case 6:
+                        case 4:
+                            //  op == 0b1x0 is UNDEFINED
+                            return TRANS_STATUS_ILLEGAL_INSN;
                         default:
                             g_assert_not_reached();
                     }
@@ -12914,6 +14198,18 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                     mve_extract_2op(&args, insn);
                     return trans_vhadd_u(s, &args);
                 }
+                if(is_insn_vrhadd_s(insn)) {
+                    ARCH(MVE);
+                    arg_2op args;
+                    mve_extract_2op(&args, insn);
+                    return trans_vrhadd_s(s, &args);
+                }
+                if(is_insn_vrhadd_u(insn)) {
+                    ARCH(MVE);
+                    arg_2op args;
+                    mve_extract_2op(&args, insn);
+                    return trans_vrhadd_u(s, &args);
+                }
                 if(is_insn_vhsub_s(insn)) {
                     ARCH(MVE);
                     arg_2op args;
@@ -12955,6 +14251,28 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                     mve_extract_vmov_gp(&a, insn);
                     int from_gp = extract32(insn, 20, 1) == 0;
                     return trans_vmov_between_gp_vec(s, &a, from_gp);
+                }
+                if(is_insn_vadc(insn)) {
+                    ARCH(MVE);
+                    arg_2op args;
+                    mve_extract_2op_no_size(&args, insn);
+                    bool carry_init = extract32(insn, 12, 1) == 1;
+                    if(carry_init) {
+                        return trans_vadci(s, &args);
+                    } else {
+                        return trans_vadc(s, &args);
+                    }
+                }
+                if(is_insn_vsbc(insn)) {
+                    ARCH(MVE);
+                    arg_2op args;
+                    mve_extract_2op_no_size(&args, insn);
+                    bool carry_init = extract32(insn, 12, 1) == 1;
+                    if(carry_init) {
+                        return trans_vsbci(s, &args);
+                    } else {
+                        return trans_vsbc(s, &args);
+                    }
                 }
                 if(is_insn_vcadd90(insn)) {
                     ARCH(MVE);
@@ -13355,6 +14673,17 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                     a.size = is_sized ? a.size : 0;
                     return trans_vmlsdav(s, &a);
                 }
+                if(is_insn_vabav(insn)) {
+                    ARCH(MVE);
+                    arg_vabav a;
+                    mve_extract_vabav(&a, insn);
+                    bool is_signed = extract32(insn, 28, 1) == 0;
+                    if(is_signed) {
+                        return trans_vabav_s(s, &a);
+                    } else {
+                        return trans_vabav_u(s, &a);
+                    }
+                }
                 if(is_insn_vqadd_u(insn)) {
                     ARCH(MVE);
                     arg_2op args;
@@ -13402,6 +14731,18 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                     arg_2scalar args;
                     mve_extract_2op_scalar(&args, insn);
                     return trans_vqsub_s_scalar(s, &args);
+                }
+                if(is_insn_vqabs(insn)) {
+                    ARCH(MVE);
+                    arg_1op args;
+                    mve_extract_1op(&args, insn);
+                    return trans_vqabs(s, &args);
+                }
+                if(is_insn_vqneg(insn)) {
+                    ARCH(MVE);
+                    arg_1op args;
+                    mve_extract_1op(&args, insn);
+                    return trans_vqneg(s, &args);
                 }
                 if(is_insn_vmull(insn)) {
                     ARCH(MVE);
@@ -13541,6 +14882,220 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                         }
                     }
                 }
+                if(is_insn_vqdmull(insn)) {
+                    ARCH(MVE);
+                    arg_2op a;
+                    mve_extract_2op_sz28(&a, insn);
+
+                    uint32_t top_half = extract32(insn, 12, 1) == 1;
+                    if(top_half) {
+                        return trans_vqdmullt(s, &a);
+                    } else {
+                        return trans_vqdmullb(s, &a);
+                    }
+                }
+                if(is_insn_vqdmull_scalar(insn)) {
+                    ARCH(MVE);
+                    arg_2scalar a;
+                    mve_extract_2op_scalar_sz28(&a, insn);
+
+                    uint32_t top_half = extract32(insn, 12, 1) == 1;
+                    if(top_half) {
+                        return trans_vqdmullt_scalar(s, &a);
+                    } else {
+                        return trans_vqdmullb_scalar(s, &a);
+                    }
+                }
+                if(is_insn_vqdmulh(insn)) {
+                    ARCH(MVE);
+                    arg_2op a;
+                    mve_extract_2op(&a, insn);
+
+                    uint32_t is_rounding = extract32(insn, 28, 1) == 1;
+                    if(is_rounding) {
+                        return trans_vqrdmulh(s, &a);
+                    } else {
+                        return trans_vqdmulh(s, &a);
+                    }
+                }
+                if(is_insn_vqdmulh_scalar(insn)) {
+                    ARCH(MVE);
+                    arg_2scalar a;
+                    mve_extract_2op_scalar(&a, insn);
+
+                    uint32_t is_rounding = extract32(insn, 28, 1) == 1;
+                    if(is_rounding) {
+                        return trans_vqrdmulh_scalar(s, &a);
+                    } else {
+                        return trans_vqdmulh_scalar(s, &a);
+                    }
+                }
+                if(is_insn_vqdmlah(insn)) {
+                    ARCH(MVE);
+                    arg_2scalar a;
+                    mve_extract_2op_scalar(&a, insn);
+                    uint32_t is_rounding = extract32(insn, 5, 1) == 0;
+
+                    if(is_rounding) {
+                        return trans_vqrdmlah(s, &a);
+                    } else {
+                        return trans_vqdmlah(s, &a);
+                    }
+                }
+                if(is_insn_vqdmlash(insn)) {
+                    ARCH(MVE);
+                    arg_2scalar a;
+                    mve_extract_2op_scalar(&a, insn);
+                    uint32_t is_rounding = extract32(insn, 5, 1) == 0;
+
+                    if(is_rounding) {
+                        return trans_vqrdmlash(s, &a);
+                    } else {
+                        return trans_vqdmlash(s, &a);
+                    }
+                }
+                if(is_insn_vstr(insn)) {
+                    ARCH(MVE);
+                    arg_vldst_sg a;
+                    mve_extract_vldst_sg(&a, insn);
+                    return trans_vstr_sg(s, &a);
+                }
+                if(is_insn_vstr_imm(insn)) {
+                    ARCH(MVE);
+                    arg_vldst_sg_imm a;
+                    mve_extract_vldst_sg_imm(&a, insn);
+
+                    uint32_t is_doubleword = extract32(insn, 8, 1) == 1;
+                    if(is_doubleword) {
+                        return trans_vstrd_sg_imm(s, &a);
+                    } else {
+                        return trans_vstrw_sg_imm(s, &a);
+                    }
+                }
+                if(is_insn_vldr(insn)) {
+                    ARCH(MVE);
+                    arg_vldst_sg a;
+                    mve_extract_vldst_sg(&a, insn);
+
+                    uint32_t is_signed = extract32(insn, 28, 1) == 0;
+                    if(is_signed) {
+                        return trans_vldr_s_sg(s, &a);
+                    } else {
+                        return trans_vldr_u_sg(s, &a);
+                    }
+                }
+                if(is_insn_vldr_imm(insn)) {
+                    ARCH(MVE);
+                    arg_vldst_sg_imm a;
+                    mve_extract_vldst_sg_imm(&a, insn);
+
+                    uint32_t is_doubleword = extract32(insn, 8, 1) == 1;
+                    if(is_doubleword) {
+                        return trans_vldrd_sg_imm(s, &a);
+                    } else {
+                        return trans_vldrw_sg_imm(s, &a);
+                    }
+                }
+                if(is_insn_vqrshrn(insn)) {
+                    ARCH(MVE);
+                    arg_2shift a;
+                    mve_extract_rshift_imm(&a, insn);
+                    uint32_t top_half = extract32(insn, 12, 1) == 1;
+                    uint32_t is_signed = extract32(insn, 28, 1) == 0;
+
+                    if(top_half) {
+                        if(is_signed) {
+                            return trans_vqrshrnt_s(s, &a);
+                        } else {
+                            return trans_vqrshrnt_u(s, &a);
+                        }
+                    } else {
+                        if(is_signed) {
+                            return trans_vqrshrnb_s(s, &a);
+                        } else {
+                            return trans_vqrshrnb_u(s, &a);
+                        }
+                    }
+                }
+                if(is_insn_vqrshrun(insn)) {
+                    ARCH(MVE);
+                    arg_2shift a;
+                    mve_extract_rshift_imm(&a, insn);
+                    uint32_t top_half = extract32(insn, 12, 1) == 1;
+
+                    if(top_half) {
+                        return trans_vqrshrunt(s, &a);
+                    } else {
+                        return trans_vqrshrunb(s, &a);
+                    }
+                }
+                if(is_insn_vqshrn(insn)) {
+                    ARCH(MVE);
+                    arg_2shift a;
+                    mve_extract_rshift_imm(&a, insn);
+                    uint32_t top_half = extract32(insn, 12, 1) == 1;
+                    uint32_t is_signed = extract32(insn, 28, 1) == 0;
+
+                    if(top_half) {
+                        if(is_signed) {
+                            return trans_vqshrnt_s(s, &a);
+                        } else {
+                            return trans_vqshrnt_u(s, &a);
+                        }
+                    } else {
+                        if(is_signed) {
+                            return trans_vqshrnb_s(s, &a);
+                        } else {
+                            return trans_vqshrnb_u(s, &a);
+                        }
+                    }
+                }
+                if(is_insn_vqshrun(insn)) {
+                    ARCH(MVE);
+                    arg_2shift a;
+                    mve_extract_rshift_imm(&a, insn);
+                    uint32_t top_half = extract32(insn, 12, 1) == 1;
+
+                    if(top_half) {
+                        return trans_vqshrunt(s, &a);
+                    } else {
+                        return trans_vqshrunb(s, &a);
+                    }
+                }
+                if(is_insn_vbrsr(insn)) {
+                    ARCH(MVE);
+                    arg_2scalar a;
+                    mve_extract_2op_scalar(&a, insn);
+                    return trans_vbrsr(s, &a);
+                }
+                if(is_insn_vshlc(insn)) {
+                    ARCH(MVE);
+                    arg_vshlc a;
+                    mve_extract_vshlc(&a, insn);
+                    return trans_vshlc(s, &a);
+                }
+                if(is_insn_vshrn(insn)) {
+                    ARCH(MVE);
+                    arg_2shift a;
+                    mve_extract_rshift_imm(&a, insn);
+                    uint32_t top_half = extract32(insn, 12, 1) == 1;
+                    if(top_half) {
+                        return trans_vshrnt(s, &a);
+                    } else {
+                        return trans_vshrnb(s, &a);
+                    }
+                }
+                if(is_insn_vrshrn(insn)) {
+                    ARCH(MVE);
+                    arg_2shift a;
+                    mve_extract_rshift_imm(&a, insn);
+                    uint32_t top_half = extract32(insn, 12, 1) == 1;
+                    if(top_half) {
+                        return trans_vrshrnt(s, &a);
+                    } else {
+                        return trans_vrshrnb(s, &a);
+                    }
+                }
             }
 #endif
             if(((insn >> 24) & 3) == 3) {
@@ -13549,28 +15104,6 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                 if(disas_neon_data_insn(env, s, insn)) {
                     goto illegal_op;
                 }
-            } else if(((insn >> 25) & 0xf) == 0b0110 && (op1 & 0b1101) == 0b0001 && (op4 >> 2) == 0) {
-#ifdef TARGET_PROTO_ARM_M
-                /* VLSTM, VLLDM */
-                ARCH(8);
-                if(s->ns) {
-                    goto illegal_op;
-                }
-                bool lowRegsOnly = ((insn >> 7) & 1) == 0;
-                if(!lowRegsOnly) {
-                    ARCH(8_1M);
-                }
-                /* Sync PC to restore instruction count if an exceptcion is raised at runtime in the helper */
-                int op2 = (insn >> 20) & 1;
-                gen_sync_pc(s);
-                if(op2 == 0) {
-                    gen_helper_v8m_vlstm(cpu_env, rn, lowRegsOnly);
-                } else {
-                    gen_helper_v8m_vlldm(cpu_env, rn, lowRegsOnly);
-                }
-#else
-                goto illegal_op;
-#endif
             } else {
                 gen_set_pc(current_pc);
 
@@ -13590,19 +15123,37 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                 arg_vctp a;
                 mve_extract_vctp(&a, insn);
                 return trans_vctp(s, &a);
-            }
-#endif
-            if(is_insn_wls(insn)) {
-                ARCH(8);
+            } else if(is_insn_wls(insn)) {
+                ARCH(8_1M);
                 return trans_wls(s, insn);
             } else if(is_insn_dls(insn)) {
-                ARCH(8);
+                ARCH(8_1M);
                 return trans_dls(s, insn);
             } else if(is_insn_le(insn)) {
-                ARCH(8);
+                ARCH(8_1M);
                 return trans_le(s, insn);
-            } else if(insn & (1 << 15)) {
+            } else if(is_insn_lctp(insn)) {
+                ARCH(8_1M);
+                ARCH(MVE);
+                return trans_lctp(s);
+            }
+#endif
+            if(insn & (1 << 15)) {
                 /* Branches, misc control.  */
+#ifdef TARGET_PROTO_ARM_M
+                if(is_insn_bf_bfx_bfl_bflx_bfcsel(insn)) {
+                    /* Check for BF, BFX, BFL, BFLX, BFCSEL (M-profile branch future insns).
+                     * The architecture permits an implementation to implement these as NOPs
+                     * (equivalent to discarding the LO_BRANCH_INFO cache immediately),
+                     * and we take that IMPDEF option.
+                     *
+                     * But if needed we should think of possibility of implementing
+                     * branch cache and these instructions properly.
+                     */
+                    ARCH(8_1M);
+                    return TRANS_STATUS_SUCCESS;
+                }
+#endif
                 if(insn & 0x5000) {
                     /* Unconditional branch.  */
                     /* signextend(hw1[10:0]) -> offset[:12].  */
@@ -13717,7 +15268,7 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                             case 4: /* bxj */
                                 /* Trivial implementation equivalent to bx.  */
                                 tmp = load_reg(s, rn);
-                                gen_bx(s, tmp, rn == 14 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE);
+                                gen_bx(s, tmp, rn == 14 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE, false);
                                 break;
                             case 5: /* Exception return.  */
                                 if(s->user) {
@@ -14072,7 +15623,7 @@ static int disas_thumb2_insn(CPUState *env, DisasContext *s, uint16_t insn_hw1)
                     /* Stack pop - loading PC form stack
                      * Local jump - SP is not used
                      */
-                    gen_bx(s, tmp, rn == 13 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE);
+                    gen_bx(s, tmp, rn == 13 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE, true);
                 } else {
                     store_reg(s, rs, tmp);
                 }
@@ -14111,9 +15662,9 @@ illegal_op:
     return 1;
 }
 
-static void disas_thumb_insn(CPUState *env, DisasContext *s)
+static void disas_thumb_insn(CPUState *env, DisasContext *s, uint16_t insn, uint16_t insn_hw2, uint32_t opcode)
 {
-    uint32_t val, insn, op, rm, rn, rd, shift, cond;
+    uint32_t val, op, rm, rn, rd, shift, cond;
     int32_t offset;
     int i;
     TCGv tmp;
@@ -14130,10 +15681,8 @@ static void disas_thumb_insn(CPUState *env, DisasContext *s)
         }
     }
 
-    insn = lduw_code(s->base.pc);
-
     if(env->count_opcodes) {
-        generate_opcode_count_increment(env, insn);
+        generate_opcode_count_increment(env, opcode);
     }
 
     s->base.pc += 2;
@@ -14280,6 +15829,11 @@ static void disas_thumb_insn(CPUState *env, DisasContext *s)
                                 goto illegal_op;
                             }
 
+                            if(unlikely(s->base.guest_profile)) {
+                                generate_stack_announcement(
+                                    tmp, link ? STACK_FRAME_ADD : (rm == 14 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE), true);
+                            }
+
                             tmp2 = tcg_const_i32(link);
                             gen_helper_v8m_blxns(cpu_env, tmp, tmp2);
                             tcg_temp_free_i32(tmp2);
@@ -14301,7 +15855,8 @@ static void disas_thumb_insn(CPUState *env, DisasContext *s)
                         /* Check the link bit if set then add frame (blx),
                            else check if the target register is link then remove frame (bx)
                            else there was no stack change (custom jump) */
-                        gen_bx(s, tmp, insn & (1 << 7) ? STACK_FRAME_ADD : (rm == 14 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE));
+                        gen_bx(s, tmp, insn & (1 << 7) ? STACK_FRAME_ADD : (rm == 14 ? STACK_FRAME_POP : STACK_FRAME_NO_CHANGE),
+                               !link);
                         break;
                 }
                 break;
@@ -14726,6 +16281,16 @@ static void disas_thumb_insn(CPUState *env, DisasContext *s)
 
                 case 0xe: /* bkpt */
                     ARCH(5);
+                    /* Check for semihosting call and intercept it in privileged mode to provide some semblance of security on non
+                     * Cortex-M */
+                    if((insn & 0xff) == 0xab
+#ifndef TARGET_PROTO_ARM_M
+                       && !s->user
+#endif
+                    ) {
+                        gen_exception_insn(s, 0, EXCP_SEMIHOST);
+                        break;
+                    }
                     gen_exception_insn(s, 2, EXCP_BKPT);
                     LOCK_TB(s->base.tb);
                     break;
@@ -14833,6 +16398,13 @@ static void disas_thumb_insn(CPUState *env, DisasContext *s)
 
             if(cond == 0xf) {
                 /* swi */
+#ifndef TARGET_PROTO_ARM_M
+                /* Check for semihosting call */
+                if((insn & 0xff) == 0xab && !s->user) {
+                    gen_exception_insn(s, 0, EXCP_SEMIHOST);
+                    break;
+                }
+#endif
                 gen_set_pc_im(s->base.pc);
                 s->base.is_jmp = DISAS_SWI;
                 LOCK_TB(s->base.tb);
@@ -14852,7 +16424,7 @@ static void disas_thumb_insn(CPUState *env, DisasContext *s)
 
         case 14:
             if(insn & (1 << 11)) {
-                if(disas_thumb2_insn(env, s, insn)) {
+                if(disas_thumb2_insn(env, s, ((uint32_t)insn << 16) | insn_hw2)) {
                     goto undef32;
                 }
                 break;
@@ -14871,7 +16443,7 @@ static void disas_thumb_insn(CPUState *env, DisasContext *s)
             }
             break;
         case 15:
-            if(disas_thumb2_insn(env, s, insn)) {
+            if(disas_thumb2_insn(env, s, ((uint32_t)insn << 16) | insn_hw2)) {
                 goto undef32;
             }
             break;
@@ -14891,23 +16463,84 @@ undef:
 int disas_insn(CPUState *env, DisasContext *dc)
 {
     target_ulong start_pc = dc->base.pc;
-    tcg_gen_insn_start(start_pc, pack_condexec(dc));
-    uint64_t insn = 0;
+    uint32_t insn = 0;
+    uint16_t insn_hw2 = 0;
+    int fetch_err = 0;
+    target_ulong fault_address = start_pc;
 
-    if(unlikely(env->are_pre_opcode_execution_hooks_enabled || env->are_post_opcode_execution_hooks_enabled)) {
-        if(dc->thumb) {
-            insn = lduw_code(dc->base.pc);
-        } else {
-            insn = ldl_code(dc->base.pc);
+#ifdef TARGET_PROTO_ARM_M
+    if(unlikely(!dc->thumb)) {
+        /* Armv8-M ARM rule RSQLX: no instruction can execute with
+         * EPSR.T clear. */
+        tcg_gen_insn_start(start_pc, pack_condexec(dc));
+        gen_exception_insn(dc, 0, EXCP_INVSTATE);
+        LOCK_TB(dc->base.tb);
+        return 0;
+    }
+#endif
+
+    /* Fetch the entire instruction before generating any code for it. If a fetch
+     * fails after earlier instructions have been translated into this block,
+     * they must execute before the fault is raised. */
+    if(dc->thumb) {
+        insn = lduw_err_code(start_pc, &fetch_err);
+        if(!fetch_err) {
+            /* Thumb prefixes 11101, 11110, and 11111 indicate a 32-bit
+             * instruction. Do not fetch past a 16-bit instruction. */
+            bool needs_second_halfword = (insn >> 11) >= 0b11101;
+#ifndef TARGET_PROTO_ARM_M
+            if(!arm_feature(env, ARM_FEATURE_THUMB2)) {
+                /* The Thumb-1 decoder handles second BL/BLX halfwords and a
+                 * first BL halfword at a page boundary without another fetch. */
+                needs_second_halfword = (insn & 0xf800) == 0xf000 && ((start_pc + 2) & ~TARGET_PAGE_MASK) != 0;
+            }
+#endif
+            if(needs_second_halfword) {
+                fault_address = start_pc + 2;
+                insn_hw2 = lduw_err_code(fault_address, &fetch_err);
+            }
         }
-
-        if(env->are_pre_opcode_execution_hooks_enabled) {
-            generate_pre_opcode_execution_hook(env, dc->base.pc, insn);
+    } else {
+        insn = ldl_err_code(start_pc, &fetch_err);
+    }
+    if(unlikely(fetch_err)) {
+        if(start_pc == dc->base.tb->pc) {
+            /* There is nothing to execute before the fault. Retry the failing
+             * fetch with fault reporting enabled to raise the exception. */
+            if(dc->thumb && fault_address != start_pc) {
+                /* fault_address != start_pc means this is a 32-bit instruction,
+                 * as the fetches of the 16-bit halves happen sequentially and
+                 * fault_address records the last potentially failing fetch,
+                 * see above. */
+                insn_hw2 = lduw_code(fault_address);
+            } else if(dc->thumb) {
+                insn = lduw_code(fault_address);
+            } else {
+                insn = ldl_code(fault_address);
+            }
+        } else {
+            /* Execution will reach the faulting instruction in a new block. */
+            return -1;
         }
     }
 
+    /* A 32-bit Thumb-2 instruction is encoded as its first halfword in the upper
+     * 16 bits of the instruction word and its second halfword in the lower ones.
+     * Report the whole opcode to the counters and execution hooks. */
+    uint32_t opcode = insn;
+    if(dc->thumb && fault_address != start_pc) {
+        opcode <<= 16;
+        opcode |= insn_hw2;
+    }
+
+    tcg_gen_insn_start(start_pc, pack_condexec(dc));
+
+    if(unlikely(env->are_pre_opcode_execution_hooks_enabled)) {
+        generate_pre_opcode_execution_hook(env, start_pc, opcode);
+    }
+
     if(dc->thumb) {
-        disas_thumb_insn(env, dc);
+        disas_thumb_insn(env, dc, insn, insn_hw2, opcode);
         if(dc->condexec_mask) {
             dc->condexec_cond = (dc->condexec_cond & 0xe) | ((dc->condexec_mask >> 4) & 1);
             dc->condexec_mask = (dc->condexec_mask << 1) & 0x1f;
@@ -14916,11 +16549,11 @@ int disas_insn(CPUState *env, DisasContext *dc)
             }
         }
     } else {
-        disas_arm_insn(env, dc);
+        disas_arm_insn(env, dc, insn);
     }
 
     if(unlikely(env->are_post_opcode_execution_hooks_enabled)) {
-        generate_post_opcode_execution_hook(env, start_pc, insn);
+        generate_post_opcode_execution_hook(env, start_pc, opcode);
     }
 
     return dc->base.pc - start_pc;
@@ -15009,7 +16642,15 @@ int gen_intermediate_code(CPUState *env, DisasContextBase *base)
     DisasContext *dc = (DisasContext *)base;
     bool was_in_it_block = dc->thumb && dc->condexec_mask;
 
-    base->tb->size += disas_insn(env, (DisasContext *)base);
+    int insn_size = disas_insn(env, (DisasContext *)base);
+    if(insn_size < 0) {
+        /* The faulting instruction was not translated. Execute the preceding
+         * instructions before looking up a block at the faulting PC. */
+        base->tb->icount--;
+        return 0;
+    }
+
+    base->tb->size += insn_size;
 
     if(dc->condjmp && !dc->base.is_jmp) {
         gen_set_label(dc->condlabel);
@@ -15028,7 +16669,7 @@ int gen_intermediate_code(CPUState *env, DisasContextBase *base)
     return 1;
 }
 
-uint32_t gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
+void gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
 {
     DisasContext *dc = (DisasContext *)base;
     /* At this stage dc.condjmp will only be set when the skipped
@@ -15075,8 +16716,14 @@ uint32_t gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
         gen_goto_tb(dc, 1, dc->base.pc);
         dc->condjmp = 0;
     }
+}
 
-    return dc->thumb;
+uint32_t get_disas_flags(CPUState *env)
+{
+    if(env->thumb) {
+        return DISAS_FLAGS_THUMB;
+    }
+    return DISAS_FLAGS_AARCH32;
 }
 
 void restore_state_to_opc(CPUState *env, TranslationBlock *tb, target_ulong *data)
@@ -15087,6 +16734,24 @@ void restore_state_to_opc(CPUState *env, TranslationBlock *tb, target_ulong *dat
 
 int process_interrupt(int interrupt_request, CPUState *env)
 {
+#ifdef TARGET_PROTO_ARM_M
+    if(env->v7m.locked_up) {
+        /* Armv8-M ARM rule RXQSR: exit from Lockup is only by:
+         * - A Cold reset (handled in cpu_reset),
+         * - A Warm reset (handled in cpu_reset),
+         * - Entry to Debug state (not modelled),
+         * - Preemption by an NMI exception (handled below).
+         * The Lockup PC is used as the return address (RSPPN). */
+        if((interrupt_request & CPU_INTERRUPT_HARD) && tlib_nvic_find_pending_irq() == ARMV7M_EXCP_NMI) {
+            v7m_set_locked_up(env, false);
+            env->exception_index = EXCP_IRQ;
+            do_interrupt(env);
+            return 1;
+        }
+        return 0;
+    }
+#endif
+
     if(tlib_is_in_debug_mode()) {
         return 0;
     }
@@ -15108,7 +16773,7 @@ int process_interrupt(int interrupt_request, CPUState *env)
     //  fix from https://bugs.launchpad.net/qemu/+bug/942659
     if((interrupt_request & CPU_INTERRUPT_HARD) &&
 #ifdef TARGET_PROTO_ARM_M
-       (env->regs[15] < 0xffffffe0) && !(env->v7m.primask[env->secure] & PRIMASK_EN))
+       (env->regs[15] < ARM_M_FNC_RETURN_MIN))
 #else
        !(env->uncached_cpsr & CPSR_I))
 #endif

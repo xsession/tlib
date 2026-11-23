@@ -23,6 +23,7 @@
 
 typedef void MVEGenLdStFn(TCGv_ptr, TCGv_ptr, TCGv_i32);
 typedef void MVEGenLdStIlFn(DisasContext *, uint32_t, TCGv_i32);
+typedef void MVEGenLdStSGFn(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_i32);
 typedef void MVEGenTwoOpScalarFn(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_i32);
 typedef void MVEGenTwoOpShiftFn(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_i32);
 typedef void MVEGenTwoOpFn(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr);
@@ -31,16 +32,51 @@ typedef void MVEGenScalarCmpFn(TCGv_ptr, TCGv_ptr, TCGv_i32);
 typedef void MVEGenVIDUPFn(TCGv_i32, TCGv_ptr, TCGv_ptr, TCGv_i32, TCGv_i32);
 typedef void MVEGenVIWDUPFn(TCGv_i32, TCGv_ptr, TCGv_ptr, TCGv_i32, TCGv_i32, TCGv_i32);
 typedef void MVEGenVADDVFn(TCGv_i32, TCGv_ptr, TCGv_ptr, TCGv_i32);
+typedef void MVEGenVABAVFn(TCGv_i32, TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_i32);
 typedef void MVEGenOneOpFn(TCGv_ptr, TCGv_ptr, TCGv_ptr);
 typedef void MVEGenOneOpImmFn(TCGv_ptr, TCGv_ptr, TCGv_i64);
 typedef void MVEGenLongDualAccOpFn(TCGv_i64, TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_i64);
 typedef void MVEGenDualAccOpFn(TCGv_i32, TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_i32);
 typedef void MVEWideShiftImmFn(TCGv_i64, TCGv_i64, int64_t shift);
+typedef void MVEWideShiftFn(TCGv_i64, TCGv_ptr, TCGv_i64, TCGv_i32);
+typedef void MVEShiftImmFn(TCGv_i32, TCGv_i32, int32_t shift);
+typedef void MVEShiftFn(TCGv_i32, TCGv_ptr, TCGv_i32, TCGv_i32);
 
 /* Note that the gvec expanders operate on offsets + sizes.  */
 typedef void GVecGen3Fn(unsigned, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef void GVecGen2Fn(unsigned, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef void GVecGen2iFn(unsigned, uint32_t, uint32_t, int64_t, uint32_t, uint32_t);
+
+/* Arguments for VMSR/VMRS system register instruction */
+typedef struct {
+    int rt;
+    int reg;
+    int l;
+} arg_vmsr_vmrs;
+
+/* Arguments for VLDR/VSTR system register instruction */
+typedef struct {
+    int rn;
+    int reg;
+    int imm;
+    int a;
+    int w;
+    int p;
+} arg_vldr_vstr_sysreg;
+
+/* Arguments for VLSTM/VLLDM instructions */
+typedef struct {
+    bool low_regs_only;
+    bool is_vlldm;
+    int rn;
+} arg_vlstm_vlldm;
+
+/* Arguments for VSCCLRM instruction */
+typedef struct {
+    int vd;
+    int imm;
+    int size;
+} arg_vscclrm;
 
 /*
  * Arguments of stores/loads:
@@ -70,6 +106,14 @@ typedef struct {
     int pat;
     int w;
 } arg_vldst_il;
+
+/* Arguments of vabav instruction */
+typedef struct {
+    int rda;
+    int qm;
+    int qn;
+    int size;
+} arg_vabav;
 
 /* Arguments of 2 operand scalar instructions */
 typedef struct {
@@ -238,12 +282,31 @@ typedef struct {
     int rdahi;
 } arg_vaddv;
 
+/* Shift by immediate */
+typedef struct {
+    int rda;   //  Register containing the value to be shifted
+    int shim;  //  The number of bits to shift by, in the range 1-32.
+} arg_mve_sh_i;
+
+/* Shift by register */
+typedef struct {
+    int rda;  //  Register containing the value to be shifted
+    int rm;   //  Register containing the value to shift by
+} arg_mve_sh_rr;
+
 /* Arguments of long (64-bit) shifts by immediate (1-32) */
 typedef struct {
     int rdalo;  //  Rda register containing lower bits of 64-bit value
     int rdahi;  //  Rda register containing upper bits of 64-bit value
     int shim;   //  "shift immediate", the immediate value
 } arg_mve_shl_ri;
+
+/* Arguments of long (64-bit) shifts by register */
+typedef struct {
+    int rdalo;  //  Rda register containing lower bits of 64-bit value
+    int rdahi;  //  Rda register containing upper bits of 64-bit value
+    int rm;     //  Register containing the amount to shift by
+} arg_mve_shl_rr;
 
 typedef struct {
     /* Vector register used as destination */
@@ -257,6 +320,43 @@ typedef struct {
     /* Exchange adjacent pairs of values in Qm */
     int x;
 } arg_vqdmladh;
+
+typedef struct {
+    /* Vector register used as destination */
+    int qd;
+    /* Vector register containing address offsets */
+    int qm;
+    /* General purpose register used for base address */
+    int rn;
+    /* Size of the operation (.S8/S16/S32/S64 suffix) */
+    int size;
+    /* Width of memory transaction (B/H/W/D instruction suffix) */
+    int msize;
+    /* Amount by which vector offset is left shifted */
+    int os;
+} arg_vldst_sg;
+
+typedef struct {
+    /* Vector register used as destination */
+    int qd;
+    /* Vector register containing address offsets */
+    int qm;
+    /* Defines if offsets should be added or subtracted */
+    int a;
+    /* Write-back */
+    int w;
+    /* Base address offset (signed) */
+    int imm;
+} arg_vldst_sg_imm;
+
+typedef struct {
+    /* Source and destination general-purpose register for carry in and out */
+    int rdm;
+    /* Source and destination vector register. */
+    int qd;
+    /* The number of bits to shift by, in the range 1-32. */
+    int imm;
+} arg_vshlc;
 
 void gen_mve_vld40b(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
 void gen_mve_vld41b(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
@@ -278,7 +378,53 @@ void gen_mve_vld21h(DisasContext *s, uint32_t qdindx, TCGv_i32 base);
 void gen_mve_vld20w(DisasContext *s, uint32_t qdindx, TCGv_i32 base);
 void gen_mve_vld21w(DisasContext *s, uint32_t qdindx, TCGv_i32 base);
 
+void gen_mve_vst40b(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst41b(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst42b(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst43b(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst40h(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst41h(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst42h(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst43h(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst40w(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst41w(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst42w(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst43w(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+
+void gen_mve_vst20b(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst21b(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst20h(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst21h(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst20w(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+void gen_mve_vst21w(DisasContext *s, uint32_t qnindx, TCGv_i32 base);
+
 void gen_mve_vpst(DisasContext *s, uint32_t mask);
+
+static inline bool is_insn_vlstm_vlldm(uint32_t insn)
+{
+    return (insn & 0xFFE0FF7F) == 0xEC200A00;
+}
+
+static inline bool is_insn_vscclrm(uint32_t insn)
+{
+    /* First bit of the instruction has to be 0 for T1 */
+    bool t1_check = extract32(insn, 8, 1) == 0 || extract32(insn, 0, 1) == 0;
+    return t1_check && (insn & 0xFFBF0E00) == 0xEC9F0A00;
+}
+
+static inline bool is_insn_vmsr_vmrs(uint32_t insn)
+{
+    return (insn & 0xFFE00FFF) == 0xEEE00A10;
+}
+
+static inline bool is_insn_vldr_vstr_sysreg(uint32_t insn)
+{
+    uint32_t p = extract32(insn, 24, 1);
+    uint32_t w = extract32(insn, 21, 1);
+    bool related_encoding = p == 0 && w == 0;
+
+    return !related_encoding && (insn & 0xFE001F80) == 0xEC000F80;
+}
 
 /*
  * Vector load/store register (encodings T5, T6, T7)
@@ -499,12 +645,26 @@ static inline bool is_insn_vpsel(uint32_t insn)
 
 static inline bool is_insn_vld4(uint32_t insn)
 {
-    return (insn & 0xFF901E01) == 0xFC901E01;
+    uint32_t size = extract32(insn, 7, 2);
+    return size != 3 && (insn & 0xFF901E01) == 0xFC901E01;
 }
 
 static inline bool is_insn_vld2(uint32_t insn)
 {
-    return (insn & 0xFF901E01) == 0xFC901E00;
+    uint32_t size = extract32(insn, 7, 2);
+    return size != 3 && (insn & 0xFF901E01) == 0xFC901E00;
+}
+
+static inline bool is_insn_vst4(uint32_t insn)
+{
+    uint32_t size = extract32(insn, 7, 2);
+    return size != 3 && (insn & 0xFF901E01) == 0xFC801E01;
+}
+
+static inline bool is_insn_vst2(uint32_t insn)
+{
+    uint32_t size = extract32(insn, 7, 2);
+    return size != 3 && (insn & 0xFF901E01) == 0xFC801E00;
 }
 
 static inline bool is_insn_vcmul(uint32_t insn)
@@ -609,6 +769,18 @@ static inline bool is_insn_vcvt_f_and_i(uint32_t insn)
     return !undefined && (insn & 0xFFB31E51) == 0xFFB30640;
 }
 
+/* VCVT from floating-point to integer */
+static inline bool is_insn_vcvt_fp(uint32_t insn)
+{
+    return (insn & 0xFFB31C51) == 0xFFB30040;
+}
+
+/* VRINT (floating-point) */
+static inline bool is_insn_vrint_fp(uint32_t insn)
+{
+    return (insn & 0xFFB31C51) == 0xFFB20440;
+}
+
 static inline bool is_insn_vmovi(uint32_t insn)
 {
     uint32_t cmode = extract32(insn, 8, 4);
@@ -671,6 +843,16 @@ static inline bool is_insn_vhadd_u(uint32_t insn)
     return (insn & 0xFF811F51) == 0xFF000040;
 }
 
+static inline bool is_insn_vrhadd_s(uint32_t insn)
+{
+    return (insn & 0xFF811F51) == 0xEF000140;
+}
+
+static inline bool is_insn_vrhadd_u(uint32_t insn)
+{
+    return (insn & 0xFF811F51) == 0xFF000140;
+}
+
 static inline bool is_insn_vhsub_s(uint32_t insn)
 {
     return (insn & 0xFF811F51) == 0xEF000240;
@@ -704,6 +886,16 @@ static inline bool is_insn_vhsub_u_scalar(uint32_t insn)
 static inline bool is_insn_vmov_gp(uint32_t insn)
 {
     return (insn & 0xFF000F1F) == 0xEE000B10;
+}
+
+static inline bool is_insn_vadc(uint32_t insn)
+{
+    return (insn & 0xFFB10F51) == 0xEE300F00;
+}
+
+static inline bool is_insn_vsbc(uint32_t insn)
+{
+    return (insn & 0xFFB10F51) == 0xFE300F00;
 }
 
 static inline bool is_insn_vcadd90(uint32_t insn)
@@ -947,6 +1139,12 @@ static inline bool is_insn_vfcadd(uint32_t insn)
     return (insn & 0xFEA11F51) == 0xFC800840;
 }
 
+static inline bool is_insn_vabav(uint32_t insn)
+{
+    uint32_t size = extract32(insn, 20, 2);
+    return size != 3 && (insn & 0xEFC10F51) == 0xEE800F01;
+}
+
 static inline bool is_insn_vqadd_u(uint32_t insn)
 {
     return (insn & 0xFF811F51) == 0xFF000050;
@@ -959,12 +1157,14 @@ static inline bool is_insn_vqadd_s(uint32_t insn)
 
 static inline bool is_insn_vqadd_u_scalar(uint32_t insn)
 {
-    return (insn & 0xFF811F70) == 0xFE000F60;
+    uint32_t size = extract32(insn, 20, 2);
+    return size != 3 && (insn & 0xFF811F70) == 0xFE000F60;
 }
 
 static inline bool is_insn_vqadd_s_scalar(uint32_t insn)
 {
-    return (insn & 0xFF811F70) == 0xEE000F60;
+    uint32_t size = extract32(insn, 20, 2);
+    return size != 3 && (insn & 0xFF811F70) == 0xEE000F60;
 }
 
 static inline bool is_insn_vqsub_u(uint32_t insn)
@@ -985,6 +1185,16 @@ static inline bool is_insn_vqsub_u_scalar(uint32_t insn)
 static inline bool is_insn_vqsub_s_scalar(uint32_t insn)
 {
     return (insn & 0xFF811F70) == 0xEE001F60;
+}
+
+static inline bool is_insn_vqabs(uint32_t insn)
+{
+    return (insn & 0xFFB31FD1) == 0xFFB00740;
+}
+
+static inline bool is_insn_vqneg(uint32_t insn)
+{
+    return (insn & 0xFFB31FD1) == 0xFFB007C0;
 }
 
 static inline bool is_insn_vmull(uint32_t insn)
@@ -1021,37 +1231,102 @@ static inline bool is_insn_vabd_fp(uint32_t insn)
 
 static inline bool is_insn_lsll_imm(uint32_t insn)
 {
-    return (insn & 0xFFF1813F) == 0xEA50010F;
+    bool related_encoding = extract32(insn, 9, 3) == 0b111; /* related encoding UQSHL (immediate) */
+    return !related_encoding && (insn & 0xFFF1813F) == 0xEA50010F;
 }
 
 static inline bool is_insn_lsrl_imm(uint32_t insn)
 {
-    return (insn & 0xFFF1813F) == 0xEA50011F;
+    bool related_encoding = extract32(insn, 9, 3) == 0b111; /* related encoding URSHR (immediate) */
+    return !related_encoding && (insn & 0xFFF1813F) == 0xEA50011F;
 }
 
 static inline bool is_insn_asrl_imm(uint32_t insn)
 {
-    return (insn & 0xFFF1813F) == 0xEA50012F;
+    bool related_encoding = extract32(insn, 9, 3) == 0b111; /* related encoding SRSHR (immediate) */
+    return !related_encoding && (insn & 0xFFF1813F) == 0xEA50012F;
 }
 
 static inline bool is_insn_uqshll_imm(uint32_t insn)
 {
-    return (insn & 0xFFF1813F) == 0xEA51010F;
+    bool related_encoding = extract32(insn, 9, 3) == 0b111; /* related encoding UQSHL (immediate) */
+    return !related_encoding && (insn & 0xFFF1813F) == 0xEA51010F;
 }
 
 static inline bool is_insn_urshrl_imm(uint32_t insn)
 {
-    return (insn & 0xFFF1813F) == 0xEA51011F;
+    bool related_encoding = extract32(insn, 9, 3) == 0b111; /* related encoding URSHR (immediate) */
+    return !related_encoding && (insn & 0xFFF1813F) == 0xEA51011F;
 }
 
 static inline bool is_insn_srshrl_imm(uint32_t insn)
 {
-    return (insn & 0xFFF1813F) == 0xEA51012F;
+    bool related_encoding = extract32(insn, 9, 3) == 0b111; /* related encoding SRSHR (immediate) */
+    return !related_encoding && (insn & 0xFFF1813F) == 0xEA51012F;
 }
 
 static inline bool is_insn_sqshll_imm(uint32_t insn)
 {
-    return (insn & 0xFFF1813F) == 0xEA51013F;
+    bool related_encoding = extract32(insn, 9, 3) == 0b111; /* related encoding SQSHL (immediate) */
+    return !related_encoding && (insn & 0xFFF1813F) == 0xEA51013F;
+}
+
+static inline bool is_insn_sqshl_imm(uint32_t insn)
+{
+    return (insn & 0xFFF08F3F) == 0xEA500F3F;
+}
+
+static inline bool is_insn_uqshl_imm(uint32_t insn)
+{
+    return (insn & 0xFFF08F3F) == 0xEA500F0F;
+}
+
+static inline bool is_insn_srshr_imm(uint32_t insn)
+{
+    return (insn & 0xFFF08F3F) == 0xEA500F2F;
+}
+
+static inline bool is_insn_urshr_imm(uint32_t insn)
+{
+    return (insn & 0xFFF08F3F) == 0xEA500F1F;
+}
+
+static inline bool is_insn_sqrshr_reg(uint32_t insn)
+{
+    return (insn & 0xFFF00FFF) == 0xEA500F2D;
+}
+
+static inline bool is_insn_uqrshl_reg(uint32_t insn)
+{
+    return (insn & 0xFFF00FFF) == 0xEA500F0D;
+}
+
+static inline bool is_insn_asrl_reg(uint32_t insn)
+{
+    /* RdaHi == '111' is related encoding */
+    uint32_t rdahi = extract32(insn, 9, 3);
+    return rdahi != 7 && (insn & 0xFFF101FF) == 0xEA50012D;
+}
+
+static inline bool is_insn_lsll_reg(uint32_t insn)
+{
+    /* RdaHi == '111' is related encoding */
+    uint32_t rdahi = extract32(insn, 9, 3);
+    return rdahi != 7 && (insn & 0xFFF101FF) == 0xEA50010D;
+}
+
+static inline bool is_insn_sqrshrl(uint32_t insn)
+{
+    /* RdaHi == '111' is related encoding */
+    uint32_t rdahi = extract32(insn, 9, 3);
+    return rdahi != 7 && (insn & 0xFFF1017F) == 0xEA51012D;
+}
+
+static inline bool is_insn_uqrshll(uint32_t insn)
+{
+    /* RdaHi == '111' is related encoding */
+    uint32_t rdahi = extract32(insn, 9, 3);
+    return rdahi != 7 && (insn & 0xFFF1017F) == 0xEA51010D;
 }
 
 static inline bool is_insn_vrmlaldavh(uint32_t insn)
@@ -1112,6 +1387,150 @@ static inline bool is_insn_vmulh_vrmulh(uint32_t insn)
     return size != 3 && (insn & 0xEFC10FF1) == 0xEE010E01;
 }
 
+static inline bool is_insn_vqdmull(uint32_t insn)
+{
+    return (insn & 0xEFF10FF1) == 0xEE300F01;
+}
+
+static inline bool is_insn_vqdmull_scalar(uint32_t insn)
+{
+    return (insn & 0xEFF10FF0) == 0xEE300F60;
+}
+
+static inline bool is_insn_vqdmulh(uint32_t insn)
+{
+    /* size == '11' is undefined */
+    uint32_t size = extract32(insn, 20, 2);
+    return size != 3 && (insn & 0xEFC11FF1) == 0xEF000B40;
+}
+
+static inline bool is_insn_vqdmulh_scalar(uint32_t insn)
+{
+    /* size == '11' is undefined */
+    uint32_t size = extract32(insn, 20, 2);
+    return size != 3 && (insn & 0xEF811F70) == 0xEE010E60;
+}
+
+static inline bool is_insn_vqdmlah(uint32_t insn)
+{
+    /* size == '11' is related encoding */
+    uint32_t size = extract32(insn, 20, 2);
+    return size != 3 && (insn & 0xFFC11FD0) == 0xEE000E40;
+}
+
+static inline bool is_insn_vqdmlash(uint32_t insn)
+{
+    /* size == '11' is related encoding */
+    uint32_t size = extract32(insn, 20, 2);
+    return size != 3 && (insn & 0xFFC11FD0) == 0xEE001E40;
+}
+
+static inline bool is_insn_vqrshrn(uint32_t insn)
+{
+    return (insn & 0xEFA00FD1) == 0xEE800F41;
+}
+
+static inline bool is_insn_vqrshrun(uint32_t insn)
+{
+    return (insn & 0xFFA00FD1) == 0xFE800FC0;
+}
+
+static inline bool is_insn_vstr(uint32_t insn)
+{
+    return (insn & 0xFFB01E00) == 0xEC800E00;
+}
+
+static inline bool is_insn_vstr_imm(uint32_t insn)
+{
+    return (insn & 0xFF111E00) == 0xFD001E00;
+}
+
+static inline bool is_insn_vldr(uint32_t insn)
+{
+    return (insn & 0xEFB01E00) == 0xEC900E00;
+}
+
+static inline bool is_insn_vldr_imm(uint32_t insn)
+{
+    return (insn & 0xFF111E00) == 0xFD101E00;
+}
+
+static inline bool is_insn_vqshrn(uint32_t insn)
+{
+    return (insn & 0xEFA00FD1) == 0xEE800F40;
+}
+
+static inline bool is_insn_vqshrun(uint32_t insn)
+{
+    return (insn & 0xFFA00FD1) == 0xEE800FC0;
+}
+
+static inline bool is_insn_vbrsr(uint32_t insn)
+{
+    /* size == 3 is related encoding */
+    uint32_t size = extract32(insn, 20, 2);
+    return size != 3 && (insn & 0xFF811F70) == 0xFE011E60;
+}
+
+static inline bool is_insn_vshlc(uint32_t insn)
+{
+    return (insn & 0xFFA01FF0) == 0xEEA00FC0;
+}
+
+static inline bool is_insn_vshrn(uint32_t insn)
+{
+    return (insn & 0xFFA00FD1) == 0xEE800FC1;
+}
+
+static inline bool is_insn_vrshrn(uint32_t insn)
+{
+    return (insn & 0xFFA00FD1) == 0xFE800FC1;
+}
+
+static void mve_extract_vlstm_vlldm(arg_vlstm_vlldm *a, uint32_t insn)
+{
+    a->low_regs_only = !extract32(insn, 7, 1);
+    a->is_vlldm = !!extract32(insn, 20, 1);
+    a->rn = extract32(insn, 16, 4);
+}
+
+static void mve_extract_vscclrm(arg_vscclrm *a, uint32_t insn)
+{
+    if(extract32(insn, 8, 1)) {
+        a->size = DOUBLE_PRECISION;
+    } else {
+        a->size = SINGLE_PRECISION;
+    }
+
+    uint32_t vd = extract32(insn, 12, 4);
+    uint32_t d = extract32(insn, 22, 1);
+    if(a->size == DOUBLE_PRECISION) {
+        a->vd = deposit32(vd, 4, 1, d);
+        a->imm = extract32(insn, 1, 7);
+    } else {
+        a->vd = deposit32(d, 1, 4, vd);
+        a->imm = extract32(insn, 0, 8);
+    }
+}
+
+static void mve_extract_vmsr_vmrs(arg_vmsr_vmrs *a, uint32_t insn)
+{
+    a->rt = extract32(insn, 12, 4);
+    a->reg = extract32(insn, 16, 4);
+    a->l = extract32(insn, 20, 1);
+}
+
+/* Extract arguments of loads/stores to system registers */
+static void mve_extract_vldr_vstr_sysreg(arg_vldr_vstr_sysreg *a, uint32_t insn)
+{
+    a->rn = extract32(insn, 16, 4);
+    a->reg = deposit32(extract32(insn, 13, 3), 3, 29, extract32(insn, 22, 1));
+    a->imm = extract32(insn, 0, 7) << 2;
+    a->w = extract32(insn, 21, 1);
+    a->a = extract32(insn, 23, 1);
+    a->p = extract32(insn, 24, 1);
+}
+
 /* Extract arguments of loads/stores */
 static void mve_extract_vldr_vstr(arg_vldr_vstr *a, uint32_t insn)
 {
@@ -1141,7 +1560,7 @@ static void mve_extract_vldr_vstr_widening(arg_vldr_vstr *a, uint32_t insn)
 }
 
 /* Extract arguments of (de)interleaving stores/loads */
-static void extract_arg_vldst_il(arg_vldst_il *a, uint32_t insn)
+static void mve_extract_vldst_il(arg_vldst_il *a, uint32_t insn)
 {
     a->qd = extract32(insn, 13, 3);
     a->rn = extract32(insn, 16, 4);
@@ -1163,6 +1582,15 @@ static void mve_extract_2op_scalar(arg_2scalar *a, uint32_t insn)
 static void mve_extract_2op_fp_scalar(arg_2scalar *a, uint32_t insn)
 {
     a->size = extract32(insn, 28, 1);
+    a->qd = deposit32(extract32(insn, 13, 3), 3, 29, extract32(insn, 22, 1));
+    a->qn = deposit32(extract32(insn, 17, 3), 3, 29, extract32(insn, 7, 1));
+    a->rm = extract32(insn, 0, 4);
+}
+
+/* Extract arguments of 2-operand scalar with size on 28th bit */
+static void mve_extract_2op_scalar_sz28(arg_2scalar *a, uint32_t insn)
+{
+    a->size = extract32(insn, 28, 1) + 1;
     a->qd = deposit32(extract32(insn, 13, 3), 3, 29, extract32(insn, 22, 1));
     a->qn = deposit32(extract32(insn, 17, 3), 3, 29, extract32(insn, 7, 1));
     a->rm = extract32(insn, 0, 4);
@@ -1480,6 +1908,14 @@ static void mve_extract_vmladav(arg_vmladav *a, uint32_t insn)
     a->rda = 2 * extract32(insn, 13, 3);
 }
 
+static void mve_extract_vabav(arg_vabav *a, uint32_t insn)
+{
+    a->rda = extract32(insn, 12, 4);
+    a->qm = deposit32(extract32(insn, 1, 3), 3, 29, extract32(insn, 5, 1));
+    a->qn = deposit32(extract32(insn, 17, 3), 3, 29, extract32(insn, 7, 1));
+    a->size = extract32(insn, 20, 2);
+}
+
 /* Extract arguments of VCMLA/VCADD floating-point instructions */
 static void mve_extract_2op_fp_size_rev(arg_2op *a, uint32_t insn)
 {
@@ -1514,10 +1950,32 @@ static void mve_extract_vaddv(arg_vaddv *a, uint32_t insn)
     a->rdahi = 2 * extract32(insn, 20, 3) + 1;
 }
 
+/* Extract arguments of shifts by immediate (1-32) */
+static void extract_mve_sh_i(DisasContext *context, arg_mve_sh_i *args, uint32_t instruction)
+{
+    args->rda = extract32(instruction, 16, 4);
+    args->shim = deposit32(extract32(instruction, 6, 2), 2, 30, extract32(instruction, 12, 3));
+}
+
+/* Extract arguments of shifts by register */
+static void extract_mve_sh_rr(DisasContext *context, arg_mve_sh_rr *args, uint32_t instruction)
+{
+    args->rda = extract32(instruction, 16, 4);
+    args->rm = extract32(instruction, 12, 4);
+}
+
 /* Extract arguments of long (64-bit) shifts by immediate (1-32) */
 static void extract_mve_shl_ri(DisasContext *context, arg_mve_shl_ri *args, uint32_t instruction)
 {
     args->shim = deposit32(extract32(instruction, 6, 2), 2, 30, extract32(instruction, 12, 3));
+    args->rdalo = times_2(context, extract32(instruction, 17, 3));
+    args->rdahi = times_2_plus_1(context, extract32(instruction, 9, 3));
+}
+
+/* Extract arguments of long (64-bit) shifts by register */
+static void extract_mve_shl_rr(DisasContext *context, arg_mve_shl_rr *args, uint32_t instruction)
+{
+    args->rm = extract32(instruction, 12, 4);
     args->rdalo = times_2(context, extract32(instruction, 17, 3));
     args->rdahi = times_2_plus_1(context, extract32(instruction, 9, 3));
 }
@@ -1530,4 +1988,33 @@ static void mve_extract_vqdmladh(arg_vqdmladh *a, uint32_t insn)
     a->qn = deposit32(extract32(insn, 17, 3), 3, 29, extract32(insn, 7, 1));
     a->qm = deposit32(extract32(insn, 1, 3), 3, 29, extract32(insn, 5, 1));
     a->x = extract32(insn, 12, 1);
+}
+
+/* Extract arguments of VSTR/VLDST (vector) instructions */
+static void mve_extract_vldst_sg(arg_vldst_sg *a, uint32_t insn)
+{
+    a->qd = deposit32(extract32(insn, 13, 3), 3, 29, extract32(insn, 22, 1));
+    a->os = extract32(insn, 0, 1);
+    a->size = extract32(insn, 7, 2);
+    a->rn = extract32(insn, 16, 4);
+    a->msize = deposit32(extract32(insn, 4, 1), 1, 31, extract32(insn, 6, 1));
+    a->qm = deposit32(extract32(insn, 1, 3), 3, 29, extract32(insn, 5, 1));
+}
+
+/* Extract arguments of VSTR/VLDST (vector/immediate) instructions */
+static void mve_extract_vldst_sg_imm(arg_vldst_sg_imm *a, uint32_t insn)
+{
+    a->a = extract32(insn, 23, 1);
+    a->qd = deposit32(extract32(insn, 13, 3), 3, 29, extract32(insn, 22, 1));
+    a->imm = extract32(insn, 0, 7);
+    a->qm = deposit32(extract32(insn, 17, 3), 3, 29, extract32(insn, 7, 1));
+    a->w = extract32(insn, 21, 1);
+}
+
+/* Extract arguments of VSHLC instruction */
+static void mve_extract_vshlc(arg_vshlc *a, uint32_t insn)
+{
+    a->rdm = extract32(insn, 0, 4);
+    a->qd = deposit32(extract32(insn, 13, 3), 3, 29, extract32(insn, 22, 1));
+    a->imm = extract32(insn, 16, 5);
 }

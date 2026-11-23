@@ -1,3 +1,4 @@
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,7 @@
 #include "helper.h"
 #include "host-utils.h"
 #include "infrastructure.h"
+#include "translate_trustzone.h"
 #include "arch_callbacks.h"
 #include "pmu.h"
 
@@ -307,6 +309,7 @@ static void cpu_reset_model_id(CPUState *env, uint32_t id)
             set_feature(env, ARM_FEATURE_THUMB_DIV);
             set_feature(env, ARM_FEATURE_DSP);
             break;
+        case ARM_CPUID_CORTEXM52:
         case ARM_CPUID_CORTEXM55:
             set_feature(env, ARM_FEATURE_VFP_FP16);
             set_feature(env, ARM_FEATURE_VFP5);
@@ -384,6 +387,20 @@ static void cpu_reset_model_id(CPUState *env, uint32_t id)
             set_feature(env, ARM_FEATURE_MPU);
 
             set_feature(env, ARM_FEATURE_THUMB_DIV);
+            set_feature(env, ARM_FEATURE_THUMB2);
+            break;
+        case ARM_CPUID_CORTEXM0PLUS:
+            //  TODO: Those should not be present on M0+ processors,
+            //        but some of our samples break without them.
+            set_feature(env, ARM_FEATURE_V7);
+            set_feature(env, ARM_FEATURE_THUMB_DIV);
+
+            set_feature(env, ARM_FEATURE_V6);
+            set_feature(env, ARM_FEATURE_V5);
+            set_feature(env, ARM_FEATURE_V4T);
+
+            set_feature(env, ARM_FEATURE_MPU);
+
             set_feature(env, ARM_FEATURE_THUMB2);
             break;
         case ARM_CPUID_CORTEXM0:
@@ -563,6 +580,7 @@ void cpu_reset(CPUState *env)
     uint32_t id = env->cp15.c0_cpuid;
     uint32_t number_of_mpu_regions = env->number_of_mpu_regions;
 #ifdef TARGET_PROTO_ARM_M
+    bool was_locked_up = env->v7m.locked_up;
     uint32_t number_of_idau_regions = env->number_of_idau_regions;
     uint32_t number_of_sau_regions = env->number_of_sau_regions;
 #endif
@@ -574,6 +592,10 @@ void cpu_reset(CPUState *env)
 #ifdef TARGET_PROTO_ARM_M
     env->number_of_idau_regions = number_of_idau_regions;
     env->number_of_sau_regions = number_of_sau_regions;
+    if(was_locked_up) {
+        /* Armv8-M ARM rule RXQSR: a Cold or Warm reset exits Lockup. */
+        tlib_on_lockup_state_change(false);
+    }
 #endif
     /* SVC mode with interrupts disabled.  */
     env->uncached_cpsr = ARM_CPU_MODE_SVC | CPSR_A | CPSR_F | CPSR_I;
@@ -583,14 +605,25 @@ void cpu_reset(CPUState *env)
     //  Set initial Security State to Secure if there is TrustZone support
     env->secure = env->v7m.has_trustzone;
 
+    if(!env->v7m.has_trustzone) {
+        /* If TrustZone is disabled, set NSACR to value that would allow access to FPU from Non-secure state */
+        env->v7m.nsacr = 0xcff;
+    }
+
     fpccr_write(env, (fpccr_read(env, false) & ~ARM_FPCCR_LSPACT_MASK) | ARM_FPCCR_ASPEN_MASK | ARM_FPCCR_LSPEN_MASK, false);
     fpccr_write(env, (fpccr_read(env, true) & ~ARM_FPCCR_LSPACT_MASK) | ARM_FPCCR_ASPEN_MASK | ARM_FPCCR_LSPEN_MASK, true);
 #endif
 
 #ifdef TARGET_PROTO_ARM_M
-    //  NOTE: This resets to 4 when MVE is present, and is UNKNOWN otherwise
-    //        We choose to always reset it to 4
-    env->v7m.ltpsize = 4;
+    /* ltpsize field resets to 4 when Low Overhead Branch (LOB) extension is present.
+     * LOB is required extension for v8.1M so we gate it behind this check.
+     * This field should be RES0 if cpu doesn't implement LOB.
+     */
+    if(arm_feature(env, ARM_FEATURE_V8_1M)) {
+        env->v7m.ltpsize = LTPSIZE_PREDICATION_DISABLED;
+        env->v7m.fpdscr[M_REG_NS] = FIELD_DP32(0, VFP_FPSCR, LTPSIZE, LTPSIZE_PREDICATION_DISABLED);
+        env->v7m.fpdscr[M_REG_S] = FIELD_DP32(0, VFP_FPSCR, LTPSIZE, LTPSIZE_PREDICATION_DISABLED);
+    }
 #endif
 
     env->vfp.xregs[ARM_VFP_FPEXC] = 0;
@@ -643,9 +676,8 @@ static const struct arm_cpu_t arm_cpu_names[] = {
     { ARM_CPUID_ARM1176JZF_S,   "arm1176jzf-s"   },
     { ARM_CPUID_ARM11MPCORE,    "arm11mpcore"    },
 
-    //  TODO: M0+ shouldn't be the same as M3. It doesn't support hardware division.
     { ARM_CPUID_CORTEXM0,       "cortex-m0"      },
-    { ARM_CPUID_CORTEXM3,       "cortex-m0+"     },
+    { ARM_CPUID_CORTEXM0PLUS,   "cortex-m0+"     },
     { ARM_CPUID_CORTEXM3,       "cortex-m1"      },
     { ARM_CPUID_CORTEXM23,      "cortex-m23"     },
     { ARM_CPUID_CORTEXM3,       "cortex-m3"      },
@@ -653,6 +685,7 @@ static const struct arm_cpu_t arm_cpu_names[] = {
     //  TODO: M4F should be separate from M4.
     { ARM_CPUID_CORTEXM4,       "cortex-m4"      },
     { ARM_CPUID_CORTEXM7,       "cortex-m4f"     },
+    { ARM_CPUID_CORTEXM52,      "cortex-m52"     },
     { ARM_CPUID_CORTEXM55,      "cortex-m55"     },
     { ARM_CPUID_CORTEXM7,       "cortex-m7"      },
     { ARM_CPUID_CORTEXM85,      "cortex-m85"     },
@@ -743,7 +776,7 @@ void cpsr_write(CPUState *env, uint32_t val, uint32_t mask)
     mask &= ~CACHED_CPSR_BITS;
     env->uncached_cpsr = (env->uncached_cpsr & ~mask) | (val & mask);
 
-    find_pending_irq_if_primask_unset(env);
+    refresh_pending_irq();
 }
 
 /* Sign/zero extend */
@@ -768,9 +801,15 @@ uint32_t HELPER(clz)(uint32_t x)
     return clz32(x);
 }
 
-int32_t HELPER(sdiv)(int32_t num, int32_t den)
+int32_t HELPER(sdiv)(CPUState *env, int32_t num, int32_t den)
 {
     if(den == 0) {
+#ifdef TARGET_PROTO_ARM_M
+        if(env->v7m.ccr[env->secure] & FIELD_MASK(V7M_CCR, DIV_0_TRP)) {
+            env->exception_index = EXCP_DIV_0;
+            cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
+        }
+#endif
         return 0;
     }
     if(num == INT_MIN && den == -1) {
@@ -779,9 +818,15 @@ int32_t HELPER(sdiv)(int32_t num, int32_t den)
     return num / den;
 }
 
-uint32_t HELPER(udiv)(uint32_t num, uint32_t den)
+uint32_t HELPER(udiv)(CPUState *env, uint32_t num, uint32_t den)
 {
     if(den == 0) {
+#ifdef TARGET_PROTO_ARM_M
+        if(env->v7m.ccr[env->secure] & FIELD_MASK(V7M_CCR, DIV_0_TRP)) {
+            env->exception_index = EXCP_DIV_0;
+            cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
+        }
+#endif
         return 0;
     }
     return num / den;
@@ -870,28 +915,156 @@ static inline void arm_announce_stack_change()
 }
 
 #ifdef TARGET_PROTO_ARM_M
-static int v7m_push(CPUState *env, uint32_t val)
+static int v7m_exception_number_with_security(CPUState *env, int exception, bool secure)
+{
+    if(!env->v7m.has_trustzone || exception >= ARMV7M_EXCP_HARDIRQ0) {
+        return exception;
+    }
+
+    switch(exception) {
+        case ARMV7M_EXCP_NMI:
+        case ARMV7M_EXCP_BUS:
+        case ARMV7M_EXCP_RESET:
+        case ARMV7M_EXCP_SECURE:
+            return exception;
+        case ARMV7M_EXCP_HARD:
+            /* HardFault is banked only when AIRCR.BFHFNMINS is one. */
+            if(tlib_nvic_interrupt_targets_secure(exception)) {
+                return exception;
+            }
+            break;
+        default:
+            break;
+    }
+
+    return secure ? BANKED_SECURE_EXCP(exception) : exception;
+}
+
+static void v7m_enter_lockup(CPUState *env, bool clear_itstate);
+
+static inline int v7m_store_helper(CPUState *env, uint32_t address, uint32_t val, enum arm_m_memory_access_type access_type,
+                                   bool is_user, bool is_secure)
 {
     uint32_t phys_ptr = 0;
     target_ulong page_size = 0;
-    int ret, prot = 0;
-    uint32_t address = env->regs[13] - 4;
-    ret = get_phys_addr(env, address, env->secure, ACCESS_DATA_STORE, !in_privileged_mode(env), &phys_ptr, &prot, &page_size,
-                        false);
+    int prot = 0;
+    int exception_index = env->exception_index;
+
+    /* get_phys_addr() sets some flags and registers that shouldn't be set on certain memory accesses.
+     * Keep them to restore later. */
+    uint32_t secure_fault_status = env->v7m.secure_fault_status;
+    uint32_t memory_fault_address = env->v7m.memory_fault_address[is_secure];
+
+    int ret = get_phys_addr(env, address, is_secure, ACCESS_DATA_STORE, is_user, &phys_ptr, &prot, &page_size, false);
     if(ret == TRANSLATE_SUCCESS) {
-        env->regs[13] = address;
-        stl_phys(env->regs[13], val);
-    } else {
-        //  Stacking error - MSTKERR
-        env->cp15.c5_data = ret;
-        if(arm_feature(env, ARM_FEATURE_V6)) {
-            env->cp15.c5_data |= (1 << 11);
+        stl_phys(address, val);
+        env->exception_index = exception_index;
+        if(env->v7m.exception_phase_fault != 0) {
+            return 1;
+        } else {
+            return 0;
         }
-        env->v7m.memory_fault_address[env->secure] = address;
-        env->v7m.fault_status[env->secure] |= MEM_FAULT_MSTKERR;
+    }
+
+    if(env->exception_index == EXCP_SECURE) {
+        /* ValidateAddress() preserves a Security attribution
+         * failure as an AUVIOL SecureFault. Do not overwrite it with the
+         * MemManage stacking syndrome merely because both failures are
+         * reported by get_phys_addr(). */
+        if(access_type == ARM_M_AT_LAZYFP) {
+            /* Lazy FP doesn't set AUVIOL bit, restore previous one */
+            env->v7m.secure_fault_status = (env->v7m.secure_fault_status & ~SECURE_FAULT_AUVIOL) |
+                                           (secure_fault_status & SECURE_FAULT_AUVIOL);
+            env->v7m.secure_fault_status |= SECURE_FAULT_LSPERR;
+        }
+
+        if(env->v7m.exception_phase_fault == 0) {
+            env->v7m.exception_phase_fault = ARMV7M_EXCP_SECURE;
+        }
+    } else {
+        /* An MPU failure during PushStack() is a MemManage stacking fault.
+         * get_phys_addr() has already recorded the fault address and access
+         * classification */
+
+        if(access_type == ARM_M_AT_STACK || access_type == ARM_M_AT_LAZYFP) {
+            /* Stack access and Lazy FP don't update MFAR. Restore previous one */
+            env->v7m.memory_fault_address[is_secure] = memory_fault_address;
+        }
+
+        if(access_type == ARM_M_AT_STACK) {
+            /* Add stacking-specific syndrome here */
+            env->v7m.fault_status[env->secure] |= MEM_FAULT_MSTKERR;
+        } else if(access_type == ARM_M_AT_LAZYFP) {
+            env->v7m.fault_status[env->secure] |= MEM_FAULT_MLSPERR;
+        } else if(access_type == ARM_M_AT_NORMAL || access_type == ARM_M_AT_MVE || access_type == ARM_M_AT_ORDERED) {
+            env->v7m.fault_status[env->secure] |= MEM_FAULT_MMFARVALID | MEM_FAULT_DACCVIOL;
+        }
+
+        if(env->v7m.exception_phase_fault == 0) {
+            env->v7m.exception_phase_fault = v7m_exception_number_with_security(env, ARMV7M_EXCP_MEM, env->secure);
+        }
+    }
+    env->exception_index = exception_index;
+    return 1;
+}
+
+static inline int v7m_load_helper(CPUState *env, uint32_t address, uint32_t *val, enum arm_m_memory_access_type access_type,
+                                  bool is_user, bool is_secure)
+{
+    /* LAZYFP access only happens on store */
+    tlib_assert(access_type != ARM_M_AT_LAZYFP);
+    uint32_t phys_ptr = 0;
+    target_ulong page_size = 0;
+    int prot = 0;
+    int exception_index = env->exception_index;
+
+    /* get_phys_addr() sets some flags and registers that shouldn't be set on certain memory accesses.
+     * Keep them to restore later. */
+    uint32_t memory_fault_address = env->v7m.memory_fault_address[is_secure];
+
+    int ret = get_phys_addr(env, address, is_secure, ACCESS_DATA_LOAD, is_user, &phys_ptr, &prot, &page_size, false);
+    if(ret == TRANSLATE_SUCCESS) {
+        *val = ldl_phys(phys_ptr);
+        env->exception_index = exception_index;
+        if(env->v7m.exception_phase_fault != 0) {
+            return 1;
+        } else {
+            return 0;
+        }
+    }
+
+    /* Translation failed, proceed to fault handling */
+    if(env->exception_index == EXCP_SECURE) {
+        /* A Non-secure read of Secure stack memory is therefore an
+         * AUVIOL SecureFault, not a MemManage unstacking fault. */
+        env->v7m.exception_phase_fault = ARMV7M_EXCP_SECURE;
+    } else {
+        /* An MPU failure during PopStack() is a MemManage unstacking
+         * fault. get_phys_addr() has already recorded the address. */
+        if(access_type == ARM_M_AT_STACK) {
+            /* Stack access doesn't update MFAR. Restore previous one */
+            env->v7m.memory_fault_address[is_secure] = memory_fault_address;
+            env->v7m.fault_status[env->secure] |= MEM_FAULT_MUNSTKERR;
+        } else if(access_type == ARM_M_AT_NORMAL || access_type == ARM_M_AT_MVE || access_type == ARM_M_AT_ORDERED) {
+            env->v7m.fault_status[env->secure] |= MEM_FAULT_MMFARVALID | MEM_FAULT_DACCVIOL;
+        }
+        env->v7m.exception_phase_fault = v7m_exception_number_with_security(env, ARMV7M_EXCP_MEM, env->secure);
+    }
+    env->exception_index = exception_index;
+    return 1;
+}
+
+static int v7m_push(CPUState *env, uint32_t val)
+{
+    uint32_t address = env->regs[13] - 4;
+    /* PushStack() allocates the complete frame even if a stacking access
+     * faults. Rule RQSSB permits abandoning the remaining memory accesses and
+     * we choose to abandon them while still advancing the architectural SP. */
+    env->regs[13] = address;
+    if(env->v7m.exception_phase_fault != 0) {
         return 1;
     }
-    return 0;
+    return v7m_store_helper(env, address, val, ARM_M_AT_STACK, !in_privileged_mode(env), env->secure);
 }
 
 static uint32_t v7m_pop(CPUState *env)
@@ -902,11 +1075,33 @@ static uint32_t v7m_pop(CPUState *env)
     return val;
 }
 
+static uint32_t v7m_pop_exception_frame(CPUState *env, bool is_user)
+{
+    uint32_t val = 0;
+    tlib_assert(env->v7m.exception_phase == V7M_EXCEPTION_PHASE_UNSTACKING);
+
+    /* PopStack() abandons frame reads after the first fault, but continues
+     * advancing SP so the complete frame can be consumed on Lockup. */
+    if(env->v7m.exception_phase_fault == 0) {
+        v7m_load_helper(env, env->regs[13], &val, ARM_M_AT_STACK, is_user, env->secure);
+    }
+    env->regs[13] += 4;
+    return val;
+}
+
+static void v7m_pop_core_register(CPUState *env, unsigned int reg, bool is_user)
+{
+    uint32_t value = v7m_pop_exception_frame(env, is_user);
+    if(env->v7m.exception_phase_fault == 0) {
+        env->regs[reg] = value;
+    }
+}
+
 static inline int fp_get_reservation_size(CPUState *env)
 {
     const int reg_size = sizeof(env->vfp.regs[0]);
     return reg_size * 8 + sizeof(vfp_get_fpscr(env)) + 4 /* Reserved for MVE */
-           + (env->secure && ((env->v7m.fpccr[env->secure] & ARM_FPCCR_TS_MASK) > 0) ? (reg_size * 8) : 0);
+           + (env->secure && ((env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_TS_MASK) > 0) ? (reg_size * 8) : 0);
 }
 
 static inline void swap_u32(uint32_t *a, uint32_t *b)
@@ -917,13 +1112,30 @@ static inline void swap_u32(uint32_t *a, uint32_t *b)
     *b = tmp;
 }
 
-/* Switch to V7M main or process stack pointer.  */
-static void switch_v7m_sp(CPUState *env, bool process)
+/* Switch to v7-M main or process stack pointer.  */
+void switch_v7m_sp(CPUState *env, bool process)
 {
     if(env->v7m.process_sp != process) {
         swap_u32(&env->v7m.other_sp, &env->regs[13]);
         env->v7m.process_sp = process;
     }
+}
+
+static void invalidate_vfp_regs(CPUState *env, bool should_clear, bool do_callee)
+{
+    if(!should_clear) {
+        /* Registers are UNKNOWN if should_clear is false, we decide to just not clear them */
+        return;
+    }
+
+    const int value = 0;
+
+    memset(env->vfp.regs, value, 16 * sizeof(env->vfp.regs[0]));
+    if(do_callee) {
+        memset(env->vfp.regs + 16, value, 16 * sizeof(env->vfp.regs[0]));
+    }
+    vfp_set_fpscr(env, value);
+    env->v7m.vpr = value;
 }
 
 static void switch_v7m_security_state(CPUState *env, bool secure)
@@ -941,97 +1153,203 @@ static void switch_v7m_security_state(CPUState *env, bool secure)
     /* If we were in thread mode before the switch, we need to remember to swap them
      * to make sure that MSP is really the Main Stack Pointer
      */
+    uint32_t new_ss_msp = env->v7m.other_ss_msp;
+    uint32_t new_ss_psp = env->v7m.other_ss_psp;
+
     if(env->v7m.process_sp) {
-        swap_u32(&env->v7m.other_ss_psp, &env->regs[13]);
-        swap_u32(&env->v7m.other_ss_msp, &env->v7m.other_sp);
+        env->v7m.other_ss_psp = env->regs[13];
+        env->v7m.other_ss_msp = env->v7m.other_sp;
     } else {
-        swap_u32(&env->v7m.other_ss_msp, &env->regs[13]);
-        swap_u32(&env->v7m.other_ss_psp, &env->v7m.other_sp);
+        env->v7m.other_ss_msp = env->regs[13];
+        env->v7m.other_ss_psp = env->v7m.other_sp;
     }
 
     env->secure = secure;
+
+    if(is_using_process_sp_current(env)) {
+        env->regs[13] = new_ss_psp;
+        env->v7m.other_sp = new_ss_msp;
+        env->v7m.process_sp = true;
+    } else {
+        env->regs[13] = new_ss_msp;
+        env->v7m.other_sp = new_ss_psp;
+        env->v7m.process_sp = false;
+    }
 }
 
 static inline bool tz_v8m_should_pop_additional_registers(uint32_t type)
 {
-    return (type & 1) == 0 && (type & (1 << 6)) > 0;
+    return (type & ARM_EXC_RETURN_S_MASK) && (!(type & ARM_EXC_RETURN_ES_MASK) || !(type & ARM_EXC_RETURN_DCRS_MASK));
+}
+
+static void v7m_consume_exception_stack_frame(CPUState *env, uint32_t type)
+{
+    bool to_secure = env->v7m.has_trustzone && (type & ARM_EXC_RETURN_S_MASK);
+    if(env->v7m.has_trustzone) {
+        switch_v7m_security_state(env, to_secure);
+    }
+    switch_v7m_sp(env, is_using_process_sp(env, (type & ARM_EXC_RETURN_MODE_MASK) == 0, env->secure));
+
+    uint32_t frame_size = tz_v8m_should_pop_additional_registers(type) ? 0x48 : 0x20;
+    if(~type & ARM_EXC_RETURN_NFPCA_MASK) {
+        frame_size += fp_get_reservation_size(env);
+    }
+    env->regs[13] += frame_size;
+    env->v7m.control[M_REG_COMMON] ^= (env->v7m.control[M_REG_COMMON] ^ (~type >> (ARM_EXC_RETURN_NFPCA - ARM_CONTROL_FPCA))) &
+                                      ARM_CONTROL_FPCA_MASK;
+}
+
+static void v7m_handle_early_exception_return_fault(CPUState *env, uint32_t type, int exception)
+{
+    if(tlib_nvic_set_pending_synchronous_fault(exception) != V7M_SYNCHRONOUS_FAULT_PENDING) {
+        /* HandleExceptionTransitions() consumes the unstacked frame only
+         * when an exception-return fault enters Lockup. The alignment flag is
+         * UNKNOWN in this case and is deterministically treated as zero. */
+        v7m_consume_exception_stack_frame(env, type);
+        env->v7m.exception = (type & ARM_EXC_RETURN_MODE_MASK) ? 0 : ARMV7M_EXCP_HARD;
+        v7m_enter_lockup(env, true);
+        arm_announce_stack_change();
+        return;
+    }
+
+    /* Rule RVJKL: the derived exception reuses the unconsumed frame. */
+    env->v7m.exception_return_tailchain = true;
+    env->v7m.exception_return_type = type;
+    env->exception_index = EXCP_IRQ;
+    cpu_loop_exit_without_hook(env);
 }
 
 void do_v7m_exception_exit(CPUState *env)
 {
     uint32_t type;
-    uint32_t xpsr;
-
-    /* Restore FAULTMASK to 0 only if the interrupt that we are exiting is not NMI */
-    /* See ARMv7-M Architecture Reference Manual - B1.4.3 */
-    if(env->v7m.exception != 2) {
-        cpu->v7m.faultmask[env->secure] = 0;
-    }
+    uint32_t xpsr = 0;
+    uint32_t pre_unstack_regs[16];
+    uint64_t pre_unstack_vfp_regs[32];
+    uint32_t pre_unstack_xpsr;
+    uint32_t pre_unstack_control;
+    uint32_t pre_unstack_fpccr[M_REG_NUM_BANKS];
+    uint32_t pre_unstack_fpscr;
+    uint32_t pre_unstack_vpr;
+    bool fp_unstack_started = false;
 
     type = env->regs[15];
+    bool exception_was_secure = env->v7m.has_trustzone && (type & ARM_EXC_RETURN_ES_MASK);
+    int validation_fault = 0;
     if(env->v7m.has_trustzone) {
         /* RNCQN: If the PE was in Non-secure state when EXC_RETURN was loaded into the PC
          * and EXC_RETURN.ES is one, an INVER SecureFault is generated [...] */
-        if(!env->secure && (type & 0x1) == 1) {
-            type &= ~0x1;
+        /* ValidateExceptionReturn() also rejects DCRS == 0 for a Non-secure
+         * exception. Both integrity failures generate INVER, and a bad ES is
+         * treated as zero for all subsequent transitions. */
+        if((!env->secure && exception_was_secure) || (!exception_was_secure && !(type & ARM_EXC_RETURN_DCRS_MASK))) {
+            type &= ~ARM_EXC_RETURN_ES_MASK;
+            exception_was_secure = false;
             env->v7m.secure_fault_status |= SECURE_FAULT_INVER;
-            env->exception_index = EXCP_SECURE;
-            cpu_loop_exit(env);
+            validation_fault = ARMV7M_EXCP_SECURE;
         }
+    }
+
+    /* Restore FAULTMASK to 0 only if the interrupt that we are exiting permits it. */
+    /* Armv8-M ARM rule RCDCR: without the Security Extension, exception return
+     * clears FAULTMASK except on return from NMI. With the Security Extension
+     * it clears the bank selected by ES only when RawExecutionPriority() is
+     * non-negative. At this point a negative raw priority means the current
+     * exception is NMI or HardFault (no configurable exception can preempt
+     * either), so both fixed-priority returns retain FAULTMASK. */
+    bool clears_faultmask = env->v7m.exception != ARMV7M_EXCP_NMI &&
+                            (!env->v7m.has_trustzone || env->v7m.exception != ARMV7M_EXCP_HARD);
+    if(clears_faultmask) {
+        env->v7m.faultmask[exception_was_secure] = 0;
     }
 
     if(env->v7m.exception != 0) {
         /* This ensures we properly complete banked secure exceptions */
-        bool need_secure_bit = false;
-        if(env->v7m.has_trustzone) {
-            if(env->v7m.exception < ARMV7M_EXCP_HARDIRQ0) {
-                switch(env->v7m.exception) {
-                    case ARMV7M_EXCP_NMI:
-                    case ARMV7M_EXCP_BUS:
-                    case ARMV7M_EXCP_RESET:
-                    case ARMV7M_EXCP_SECURE:
-                        break;
-                    case ARMV7M_EXCP_HARD:
-                        if(!tlib_nvic_interrupt_targets_secure(env->v7m.exception)) {
-                            goto banked_exception;
-                        }
-                        break;
-                    banked_exception:
-                    default:
-                        need_secure_bit = env->secure;
-                        break;
-                }
-            }
+        int completed_exception = v7m_exception_number_with_security(env, env->v7m.exception, exception_was_secure);
+        if(!tlib_nvic_complete_irq(completed_exception) && validation_fault == 0) {
+            /* ValidateExceptionReturn(): returning from an exception which
+             * is not active in the state selected by ES raises INVPC. */
+            env->v7m.fault_status[env->secure] |= USAGE_FAULT_INVPC;
+            validation_fault = v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, env->secure);
         }
-        tlib_nvic_complete_irq(env->v7m.exception | (need_secure_bit ? BANKED_SECURE_EXCP_BIT : 0));
     }
 
     if(env->interrupt_end_callback_enabled) {
         tlib_on_interrupt_end(env->exception_index);
     }
 
-    if(env->v7m.has_trustzone) {
-        /* Location of return stack type (Secure/Non-Secure) */
-        switch_v7m_security_state(env, type & (1 << 6));
-    }
-    /* Switch to the target stack.  */
-    switch_v7m_sp(env, (type & 4) != 0);
+    env->v7m.control[exception_was_secure] =
+        FIELD_DP32(env->v7m.control[exception_was_secure], V7M_CONTROL, SPSEL, type >> ARM_EXC_RETURN_SPSEL);
 
-    if((env->v7m.control[M_REG_NS] & ARM_CONTROL_FPCA_MASK) && (fpccr_read(env, env->secure) & ARM_FPCCR_CLRONRET_MASK)) {
+    if(validation_fault != 0) {
+        v7m_handle_early_exception_return_fault(env, type, validation_fault);
+        return;
+    }
+
+    /* When a pending exception can preempt the return
+     * target, the processor may optimize the exception return into a
+     * TailChain(). TailChain() performs no PopStack(), so the derived
+     * integrity checks that read the stacked frame do not occur.
+     *
+     * `tlib_nvic_find_pending_irq()` returns the highest-priority pending
+     * exception even when PRIMASK, BASEPRI or FAULTMASK masks it, but it
+     * raises the CPU interrupt line only when that exception can preempt.
+     * A masked exception must stay pending, so the line decides.
+     */
+    int pending_exception = tlib_nvic_find_pending_irq();
+    if(pending_exception > 0 && is_interrupt_pending(env, CPU_INTERRUPT_HARD)) {
+        env->v7m.exception_return_tailchain = true;
+        env->v7m.exception_return_type = type;
+        env->exception_index = EXCP_IRQ;
+        cpu_loop_exit_without_hook(env);
+        return;
+    }
+
+    if((env->v7m.control[M_REG_COMMON] & ARM_CONTROL_FPCA_MASK) &&
+       (fpccr_read(env, exception_was_secure) & ARM_FPCCR_CLRONRET_MASK)) {
         if(fpccr_read(env, true) & ARM_FPCCR_LSPACT_MASK) {
             /* Secure LSPACT won't be set if TrustZone is disabled */
+            /* Rule RJMGQ: lazy state cannot be deactivated by CLRONRET.
+             * This SecureFault is generated after exception deactivation and
+             * therefore tail-chains using the existing frame (RVJKL). */
             tlib_assert(env->v7m.has_trustzone);
             env->v7m.secure_fault_status |= SECURE_FAULT_LSERR;
-            env->exception_index = EXCP_SECURE;
-            cpu_loop_exit(env);
+            v7m_handle_early_exception_return_fault(env, type, ARMV7M_EXCP_SECURE);
+            return;
         } else {
             for(int i = 0; i < 8; ++i) {
                 env->vfp.regs[i] = 0;
             }
             vfp_set_fpscr(env, 0);
-            /* TODO: VPR should be cleared too */
+            env->v7m.vpr = 0;
         }
     }
+
+    if(env->v7m.has_trustzone) {
+        /* Location of return stack type (Secure/Non-secure) */
+        switch_v7m_security_state(env, type & ARM_EXC_RETURN_S_MASK);
+    }
+
+    /* Switch to the target stack */
+    switch_v7m_sp(env, is_using_process_sp(env, (type & ARM_EXC_RETURN_MODE_MASK) == 0, env->secure));
+    bool unstack_is_user = (type & ARM_EXC_RETURN_MODE_MASK) && FIELD_EX32(env->v7m.control[env->secure], V7M_CONTROL, nPRIV);
+
+    uint32_t frame_pointer = env->regs[13];
+    /*
+     * PopStack() only commits restored state after all frame reads and
+     * integrity checks succeed. Keep a checkpoint so that a fault which can
+     * tail-chain leaves the interrupted frame and the returning handler's
+     * register state intact. CLRONRET has already run, so any clearing it
+     * performed remains architecturally visible.
+     */
+    memcpy(pre_unstack_regs, env->regs, sizeof(pre_unstack_regs));
+    memcpy(pre_unstack_vfp_regs, env->vfp.regs, sizeof(pre_unstack_vfp_regs));
+    memcpy(pre_unstack_fpccr, env->v7m.fpccr, sizeof(pre_unstack_fpccr));
+    pre_unstack_xpsr = xpsr_read(env);
+    pre_unstack_control = env->v7m.control[M_REG_COMMON];
+    pre_unstack_fpscr = vfp_get_fpscr(env);
+    pre_unstack_vpr = env->v7m.vpr;
+    env->v7m.exception_phase = V7M_EXCEPTION_PHASE_UNSTACKING;
+    env->v7m.exception_phase_fault = 0;
 
     /* Pop registers.  */
     if(cpu->v7m.has_trustzone) {
@@ -1039,106 +1357,170 @@ void do_v7m_exception_exit(CPUState *env)
         if(tz_v8m_should_pop_additional_registers(type)) {
             uint32_t integrity = INTEGRITY_SIGN;
             integrity |= (type & ARM_EXC_RETURN_NFPCA_MASK) >> ARM_EXC_RETURN_NFPCA;
-            uint32_t signature = v7m_pop(env);
-            if(signature != integrity) {
+            uint32_t signature = v7m_pop_exception_frame(env, unstack_is_user);
+            /* PopStack() validates the signature only after a successful read. */
+            if(env->v7m.exception_phase_fault == 0 && signature != integrity) {
                 tlib_printf(LOG_LEVEL_WARNING,
                             "Integrity signature mismatch on stack, expected 0x%" PRIx32 ", got 0x%" PRIx32 ", type 0x%" PRIx32
                             ". SecureFault!",
                             integrity, signature, type);
                 /* On security integrity signature mismatch, report SecureFault */
+                /* Armv8-M ARM rules RNZCD and RTCJR: a failed integrity check
+                 * on exception return is a derived fault that must be handled
+                 * *after* the returning exception's active bit and FAULTMASK
+                 * have been cleared and after the stack pointer has been
+                 * advanced as if unstacking completed. Set
+                 * exception_phase_fault so that the remaining
+                 * v7m_pop_exception_frame() calls skip loads but still
+                 * advance SP, then fall through to the unstacking fault
+                 * handler which sets IPSR from EXC_RETURN.Mode and clears
+                 * ITSTATE on lockup. */
                 env->v7m.secure_fault_status |= SECURE_FAULT_INVIS;
-                env->v7m.secure_fault_address = env->regs[15];
-                env->exception_index = EXCP_SECURE;
-                cpu_loop_exit(env);
+                env->v7m.exception_phase_fault = ARMV7M_EXCP_SECURE;
             }
             /* Reserved */
-            v7m_pop(env);
-            env->regs[4] = v7m_pop(env);
-            env->regs[5] = v7m_pop(env);
-            env->regs[6] = v7m_pop(env);
-            env->regs[7] = v7m_pop(env);
-            env->regs[8] = v7m_pop(env);
-            env->regs[9] = v7m_pop(env);
-            env->regs[10] = v7m_pop(env);
-            env->regs[11] = v7m_pop(env);
+            v7m_pop_exception_frame(env, unstack_is_user);
+            v7m_pop_core_register(env, 4, unstack_is_user);
+            v7m_pop_core_register(env, 5, unstack_is_user);
+            v7m_pop_core_register(env, 6, unstack_is_user);
+            v7m_pop_core_register(env, 7, unstack_is_user);
+            v7m_pop_core_register(env, 8, unstack_is_user);
+            v7m_pop_core_register(env, 9, unstack_is_user);
+            v7m_pop_core_register(env, 10, unstack_is_user);
+            v7m_pop_core_register(env, 11, unstack_is_user);
         }
     }
 
-    env->regs[0] = v7m_pop(env);
-    env->regs[1] = v7m_pop(env);
-    env->regs[2] = v7m_pop(env);
-    env->regs[3] = v7m_pop(env);
-    env->regs[12] = v7m_pop(env);
-    env->regs[14] = v7m_pop(env);
-    env->regs[15] = v7m_pop(env) & ~1;
-    xpsr = v7m_pop(env);
-    env->v7m.control[M_REG_NS] |= (xpsr & RETPSR_SFPA) ? ARM_CONTROL_SFPA_MASK : 0;
-    xpsr_write(env, xpsr, 0xfffffdff);
+    v7m_pop_core_register(env, 0, unstack_is_user);
+    v7m_pop_core_register(env, 1, unstack_is_user);
+    v7m_pop_core_register(env, 2, unstack_is_user);
+    v7m_pop_core_register(env, 3, unstack_is_user);
+    v7m_pop_core_register(env, 12, unstack_is_user);
+    v7m_pop_core_register(env, 14, unstack_is_user);
+    /* Do not commit values read after an unstacking fault. */
+    uint32_t return_address = v7m_pop_exception_frame(env, unstack_is_user);
+    if(env->v7m.exception_phase_fault == 0) {
+        env->regs[15] = return_address & ~1;
+    }
+    uint32_t stacked_xpsr = v7m_pop_exception_frame(env, unstack_is_user);
+    if(env->v7m.exception_phase_fault == 0) {
+        xpsr = stacked_xpsr;
+    }
+    if(env->v7m.exception_phase_fault == 0) {
+        uint32_t stacked_exception = xpsr & 0x1ff;
+        bool return_to_handler = (type & ARM_EXC_RETURN_MODE_MASK) == 0;
+        if(return_to_handler == (stacked_exception == 0)) {
+            /* PopStack() RETPSR integrity check: Handler mode requires a
+             * nonzero IPSR, while Thread mode requires IPSR == 0. A mismatch
+             * raises UsageFault.INVPC (rules RVJKL and RNZCD). */
+            env->v7m.fault_status[env->secure] |= USAGE_FAULT_INVPC;
+            env->v7m.exception_phase_fault = v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, env->secure);
+        }
+    }
+    if(env->v7m.exception_phase_fault == 0) {
+        env->v7m.control[M_REG_COMMON] |= (xpsr & RETPSR_SFPA) ? ARM_CONTROL_SFPA_MASK : 0;
+        xpsr_write(env, xpsr, 0xfffffdff);
+    }
     /* Pop extended frame  */
     if(~type & ARM_EXC_RETURN_NFPCA_MASK) {
-        if(!env->secure && !!(env->v7m.fpccr[M_REG_S] & ARM_FPCCR_LSPACT_MASK)) {
+        uint32_t fp_frame_size = fp_get_reservation_size(env);
+
+        if(env->v7m.exception_phase_fault != 0) {
+            /* ConsumeExcStackFrame() still includes the complete FP frame if
+             * an earlier integrity or core-unstacking fault enters Lockup. */
+            env->regs[13] += fp_frame_size;
+        } else if(!env->secure && !!(env->v7m.fpccr[M_REG_S] & ARM_FPCCR_LSPACT_MASK)) {
             /* Rule RLMSY: The PE generates an LSERR SecureFault on exception return before unstacking the Floating-point context
              * or Additional floating-point context, when the following conditions are met: EXC_RETURN.FType is 0. Secure lazy
              * floating-point state preservation is active, that is, FPCCR_S.LSPACT is 1. The return is to Non-secure state. */
-            env->exception_index = EXCP_SECURE;
             env->v7m.secure_fault_status |= SECURE_FAULT_LSERR;
-            cpu_loop_exit(env);
+            env->v7m.exception_phase_fault = ARMV7M_EXCP_SECURE;
+            env->regs[13] += fp_frame_size;
         } else if(env->v7m.fpccr[env->secure] & ARM_FPCCR_LSPACT_MASK) {
             /* FP state is still valid, pop space from stack  */
             env->v7m.fpccr[env->secure] ^= ARM_FPCCR_LSPACT_MASK;
-            env->regs[13] += fp_get_reservation_size(env);
+            env->regs[13] += fp_frame_size;
         } else {
             if(~env->vfp.xregs[ARM_VFP_FPEXC] & ARM_VFP_FPEXC_FPUEN_MASK) {
-                /* FPU is disabled, revert SP and raise Usage Fault  */
-                env->regs[13] -= 0x20;
-                if(cpu->v7m.has_trustzone) {
-                    /* We need to adjust SP for additional state registers (8 + reserved + integrity), if they were pushed before
-                     */
-                    if(tz_v8m_should_pop_additional_registers(type)) {
-                        env->regs[13] -= 10 * sizeof(env->regs[0]);
-                    }
+                /* FPU is disabled, raise Usage Fault without consuming the frame  */
+                /* RRXJC: a failed permission check before FP unstacking
+                 * generates NOCP and leaves the frame available to the
+                 * derived tail-chained exception. */
+                env->v7m.fault_status[env->secure] |= USAGE_FAULT_NOCP;
+                env->v7m.exception_phase_fault = v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, env->secure);
+                env->regs[13] += fp_frame_size;
+            } else {
+                fp_unstack_started = true;
+                for(int i = 0; i < 8; ++i) {
+                    env->vfp.regs[i] = v7m_pop_exception_frame(env, unstack_is_user);
+                    env->vfp.regs[i] |= ((uint64_t)v7m_pop_exception_frame(env, unstack_is_user)) << 32;
                 }
-                env->v7m.control[M_REG_NS] &= ~ARM_CONTROL_FPCA_MASK;
-                env->exception_index = EXCP_UDEF;
-                cpu_loop_exit(env);
-            }
-            for(int i = 0; i < 8; ++i) {
-                env->vfp.regs[i] = v7m_pop(env);
-                env->vfp.regs[i] |= ((uint64_t)v7m_pop(env)) << 32;
-            }
-            vfp_set_fpscr(env, v7m_pop(env));
-            /* Pop Reserved/VPR field  */
-            v7m_pop(env);
+                vfp_set_fpscr(env, v7m_pop_exception_frame(env, unstack_is_user));
+                env->v7m.vpr = v7m_pop_exception_frame(env, unstack_is_user);
 
-            if(arm_feature(env, ARM_FEATURE_V8)) {
-                /* At this point, the internal state is Secure, so it's OK to just use env->secure here,
-                 * instead of `type.S` bit*/
-                if(env->secure && (env->v7m.fpccr[env->secure] & ARM_FPCCR_TS_MASK) > 0) {
-                    for(int i = 8; i < 16; ++i) {
-                        env->vfp.regs[i] = v7m_pop(env);
-                        env->vfp.regs[i] |= ((uint64_t)v7m_pop(env)) << 32;
+                if(arm_feature(env, ARM_FEATURE_V8)) {
+                    /* At this point, the internal state is Secure, so it's OK to just use env->secure here,
+                     * instead of `type.S` bit*/
+                    if(env->secure && (env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_TS_MASK) > 0) {
+                        for(int i = 8; i < 16; ++i) {
+                            env->vfp.regs[i] = v7m_pop_exception_frame(env, unstack_is_user);
+                            env->vfp.regs[i] |= ((uint64_t)v7m_pop_exception_frame(env, unstack_is_user)) << 32;
+                        }
                     }
                 }
             }
         }
     }
     /* Set CONTROL.FPCA to NOT(type[ARM_EXC_RETURN_NFPCA])  */
-    env->v7m.control[M_REG_NS] ^= (env->v7m.control[M_REG_NS] ^ ~type >> (ARM_EXC_RETURN_NFPCA - ARM_CONTROL_FPCA)) &
-                                  ARM_CONTROL_FPCA_MASK;
+    env->v7m.control[M_REG_COMMON] ^= (env->v7m.control[M_REG_COMMON] ^ ~type >> (ARM_EXC_RETURN_NFPCA - ARM_CONTROL_FPCA)) &
+                                      ARM_CONTROL_FPCA_MASK;
     /* Undo stack alignment.  */
     if(xpsr & 0x200) {
         env->regs[13] |= 4;
     }
-    /* ??? The exception return type specifies Thread/Handler mode.  However
-       this is also implied by the xPSR value. Not sure what to do
-       if there is a mismatch.  */
-    /* ??? Likewise for mismatches between the CONTROL register and the stack
-       pointer.  */
-    if((type & ARM_EXC_RETURN_HANDLER_MODE_MASK) != 0) {
-        env->v7m.handler_mode = false;
-    } else {
-        env->v7m.handler_mode = true;
+
+    int unstacking_fault = env->v7m.exception_phase_fault;
+    env->v7m.exception_phase = V7M_EXCEPTION_PHASE_NONE;
+    env->v7m.exception_phase_fault = 0;
+    if(unstacking_fault != 0) {
+        /* Armv8-M ARM rules RNZCD and RTCJR: the returning exception and
+         * FAULTMASK have already been cleared, and the stack pointer has been
+         * advanced as if unstacking completed. If the derived exception still
+         * cannot preempt, Lockup records the destination mode in IPSR. */
+        if(tlib_nvic_set_pending_synchronous_fault(unstacking_fault) != V7M_SYNCHRONOUS_FAULT_PENDING) {
+            env->v7m.exception = (type & ARM_EXC_RETURN_MODE_MASK) ? 0 : ARMV7M_EXCP_HARD;
+            v7m_enter_lockup(env, true);
+        } else {
+            /* PopStack() does not consume a frame when a non-Lockup
+             * exception-return fault is pended. HandleExceptionTransitions()
+             * tail-chains into the derived exception using that frame (rule
+             * RVJKL and pseudocode operation HandleExceptionTransitions). */
+            memcpy(env->regs, pre_unstack_regs, sizeof(pre_unstack_regs));
+            memcpy(env->vfp.regs, pre_unstack_vfp_regs, sizeof(pre_unstack_vfp_regs));
+            memcpy(env->v7m.fpccr, pre_unstack_fpccr, sizeof(pre_unstack_fpccr));
+            xpsr_write(env, pre_unstack_xpsr, 0xffffffff);
+            env->v7m.control[M_REG_COMMON] = pre_unstack_control;
+            vfp_set_fpscr(env, pre_unstack_fpscr);
+            env->v7m.vpr = pre_unstack_vpr;
+            if(fp_unstack_started) {
+                /* Rules RHNNW and RLMNG: when FP unstacking is abandoned for
+                 * a tail-chain, the would-be-restored FP state is zero with
+                 * the Security Extension and UNKNOWN otherwise. We choose zero
+                 * as UNKNOWN, too, for simplicity. */
+                int fp_reg_count = env->secure && (pre_unstack_fpccr[M_REG_COMMON] & ARM_FPCCR_TS_MASK) ? 16 : 8;
+                memset(env->vfp.regs, 0, fp_reg_count * sizeof(env->vfp.regs[0]));
+                vfp_set_fpscr(env, 0);
+                env->v7m.vpr = 0;
+            }
+            env->regs[13] = frame_pointer;
+            env->v7m.exception_return_tailchain = true;
+            env->v7m.exception_return_type = type;
+            env->exception_index = EXCP_IRQ;
+            cpu_loop_exit_without_hook(env);
+        }
     }
+
+    env->event_register = 1;
 }
 
 void do_v7m_secure_return(CPUState *env)
@@ -1148,82 +1530,424 @@ void do_v7m_secure_return(CPUState *env)
     switch_v7m_security_state(env, true);
     /* Only Thumb mode is supported for this architecture */
     env->thumb = true;
+    env->regs[15] = v7m_pop(env) & ~1;
 
     partialRETPSR = v7m_pop(env);
-    env->v7m.control[M_REG_NS] |= deposit32(env->v7m.control[M_REG_NS], ARM_CONTROL_SFPA, 1, partialRETPSR & RETPSR_SFPA ? 1 : 0);
-    env->v7m.exception = partialRETPSR & ~RETPSR_SFPA;
-    env->regs[15] = v7m_pop(env) & ~1;
+    env->v7m.control[M_REG_COMMON] |=
+        deposit32(env->v7m.control[M_REG_COMMON], ARM_CONTROL_SFPA, 1, partialRETPSR & RETPSR_SFPA ? 1 : 0);
+    env->v7m.exception = partialRETPSR & 0x1ff;
+
+    env->event_register = 1;
 
     tlib_printf(LOG_LEVEL_NOISY, "Secure return to 0x%08" PRIx32 ", xpsr: 0x%08" PRIx32, env->regs[15], xpsr_read(env));
 }
 
-static inline bool lsp_store_helper(CPUState *env, uint32_t *address, uint32_t val)
+bool need_fp_lazy_state_preservation(CPUState *env)
 {
-    /* No address translation in ARM-M, so discard phys_ptr */
-    uint32_t phys_ptr = 0;
-    target_ulong page_size = 0;
-    int prot = 0;
-
-    int ret = get_phys_addr(env, *address, !!(fpccr_read(env, true) & ARM_FPCCR_S_MASK), ACCESS_DATA_STORE,
-                            /* TODO: FPCCR_USER should determine this */ false, &phys_ptr, &prot, &page_size, false);
-    if(ret == TRANSLATE_SUCCESS) {
-        stl_phys(*address, val);
-        *address += sizeof(val);
-        return true;
-    } else {
-        return false;
-    }
+    bool is_secure = !!(env->v7m.fpccr[M_REG_S] & ARM_FPCCR_S_MASK);
+    return env->v7m.fpccr[is_secure] & ARM_FPCCR_LSPACT_MASK;
 }
 
-/* FPU Lazy State Preservation logic */
-void HELPER(fp_lsp)(CPUState *env)
+bool need_fp_context(CPUState *env)
+{
+    bool need_new_context = false;
+    if((env->v7m.fpccr[env->secure] & ARM_FPCCR_ASPEN_MASK) > 0) {
+        bool fp_context_active = env->v7m.control[M_REG_COMMON] & ARM_CONTROL_FPCA_MASK;
+        bool fp_regs_contain_secure = env->v7m.control[M_REG_COMMON] & ARM_CONTROL_SFPA_MASK;
+        need_new_context = (!fp_context_active || (env->secure && !fp_regs_contain_secure));
+    }
+    return need_new_context;
+}
+
+uint32_t ccr_read(CPUState *env, bool is_secure)
+{
+    uint32_t common = env->v7m.ccr[M_REG_COMMON];
+    uint32_t banked = env->v7m.ccr[is_secure];
+    uint32_t value = (common & V7M_CCR_NOT_BANKED_FIELDS) | (banked & ~V7M_CCR_NOT_BANKED_FIELDS);
+
+    if(!is_secure) {
+        value &= ~FIELD_MASK(V7M_CCR, TRD);
+    }
+
+    return value;
+}
+
+void ccr_write(CPUState *env, uint32_t value, bool is_secure)
+{
+    if(arm_feature(env, ARM_FEATURE_V8_1M) && (FIELD_MASK(V7M_CCR, LOB) & value)) {
+        tlib_printf(LOG_LEVEL_WARNING, "Trying to enable branch info cache, but it's not supported");
+        value &= ~FIELD_MASK(V7M_CCR, LOB);
+    }
+    if(FIELD_MASK(V7M_CCR, BP) & value) {
+        tlib_printf(LOG_LEVEL_WARNING, "Trying to enable branch predication, but it's not supported");
+        value &= ~FIELD_MASK(V7M_CCR, BP);
+    }
+    if(FIELD_MASK(V7M_CCR, IC) & value) {
+        tlib_printf(LOG_LEVEL_WARNING, "Trying to enable instruction cache, but it's not supported");
+        value &= ~FIELD_MASK(V7M_CCR, IC);
+    }
+    if(!is_secure) {
+        value &= ~FIELD_MASK(V7M_CCR, TRD);
+    }
+
+    env->v7m.ccr[M_REG_COMMON] = value & V7M_CCR_NOT_BANKED_FIELDS;
+    env->v7m.ccr[is_secure] = value & ~V7M_CCR_NOT_BANKED_FIELDS;
+}
+
+static inline bool lsp_store_helper(CPUState *env, uint32_t *address, uint32_t val, bool is_secure)
+{
+    bool success = v7m_store_helper(env, *address, val, ARM_M_AT_LAZYFP,
+                                    !!(env->v7m.fpccr[is_secure] & FIELD_MASK(V7M_FPCCR, USER)), is_secure) == 0;
+    *address += 4;
+    return success;
+}
+
+/* FPU Lazy State Preservation logic. Set fault_pc to NULL when calling from outside of CPU thread */
+void fp_lsp_save_to_stack(CPUState *env, void *fault_pc)
 {
     const int regSize = sizeof(env->vfp.regs[0]);
     tlib_assert(regSize == 8);
 
     bool is_secure = !!(env->v7m.fpccr[M_REG_S] & ARM_FPCCR_S_MASK);
     /* Save FP state if FPCCR.LSPACT is set  */
-    if(unlikely(env->v7m.fpccr[is_secure] & ARM_FPCCR_LSPACT_MASK)) {
-        /* Rule ITWPT: Arm recommends that when performing lazy Floating-point state preservation both the Secure and Non-secure
-         * FPCCR.LSPACT flags should be cleared. */
-        env->v7m.fpccr[M_REG_S] &= ~ARM_FPCCR_LSPACT_MASK;
-        env->v7m.fpccr[M_REG_NS] &= ~ARM_FPCCR_LSPACT_MASK;
+    if(unlikely(need_fp_lazy_state_preservation(env))) {
         /* Bits[0:2] are RES0 (range inclusive) */
-        uint32_t address = env->v7m.fpcar[is_secure] & ~0b111;
+        uint32_t address = env->v7m.fpcar[is_secure] & ARM_FPCAR_ADDRESS_MASK;
         /* Remember, we operate with double-precision aliases here
          * so for D7, up to S14, S15 are preserved, and so on
-         * TODO: Memory operations should be done with privilege
-         * (Security attribution) of FPCCR.S bit */
-        bool any_failed = false;
+         */
+        bool failed = false;
+        env->v7m.exception_phase = V7M_EXCEPTION_PHASE_LAZY_FP;
+        env->v7m.exception_phase_fault = 0;
         for(int i = 0; i < 8; ++i) {
-            any_failed |= !lsp_store_helper(env, &address, env->vfp.regs[i]);
-            any_failed |= !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32);
+            if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure) ||
+               !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure)) {
+                failed = true;
+                break;
+            }
         }
-        uint32_t fpscr = vfp_get_fpscr(env);
-        any_failed |= !lsp_store_helper(env, &address, fpscr);
+        if(!failed) {
+            uint32_t fpscr = vfp_get_fpscr(env);
+            failed = !lsp_store_helper(env, &address, fpscr, is_secure);
+        }
 
-        if(arm_feature(env, ARM_FEATURE_V8)) {
-            /* Reserved for MVE VPR register, UNKNOWN if not implemented */
-            any_failed |= !lsp_store_helper(env, &address, 0xBADCAFEE);
-            if(is_secure && (env->v7m.fpccr[is_secure] & ARM_FPCCR_TS_MASK) > 0) {
+        if(!failed && arm_feature(env, ARM_FEATURE_V8)) {
+            if(arm_feature(env, ARM_FEATURE_MVE)) {
+                failed = !lsp_store_helper(env, &address, env->v7m.vpr, is_secure);
+            } else {
+                /* Write UNKNOWN if MVE is not implemented */
+                failed = !lsp_store_helper(env, &address, 0xBADCAFEE, is_secure);
+            }
+            if(!failed && is_secure && (env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_TS_MASK) > 0) {
                 for(int i = 8; i < 16; ++i) {
-                    any_failed |= !lsp_store_helper(env, &address, env->vfp.regs[i]);
-                    any_failed |= !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32);
+                    if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure) ||
+                       !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure)) {
+                        failed = true;
+                        break;
+                    }
                 }
             }
         }
 
-        /* Set default values from FPDSCR to FPSCR in new context
-         * use the current Security state for the context creation.
-         * FPCCR.S bit will be updated at the end of the instruction by generated code in `disas_vfp_insn` */
-        vfp_set_fpscr(env, (fpscr & ~ARM_FPDSCR_VALUES_MASK) | (env->v7m.fpdscr[env->secure] & ARM_FPDSCR_VALUES_MASK));
+        int lazy_fp_fault = env->v7m.exception_phase_fault;
+        env->v7m.exception_phase = V7M_EXCEPTION_PHASE_NONE;
+        env->v7m.exception_phase_fault = 0;
 
-        if(any_failed) {
-            env->v7m.secure_fault_status |= SECURE_FAULT_LSPERR;
-            env->exception_index = EXCP_SECURE;
-            cpu_loop_exit(env);
+        if(failed) {
+            /* TakePreserveFPException() uses the readiness snapshot saved in
+             * FPCCR, rather than re-running ordinary synchronous escalation
+             * against the context which triggered preservation. */
+            uint32_t saved_fpccr = fpccr_read(env, is_secure) | (env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_COMMON_READY_MASK);
+            int result = tlib_nvic_set_pending_lazy_fp_fault(lazy_fp_fault, saved_fpccr);
+            if(result == 2) {
+                /* Rule RRNKB and TakePreserveFPException(): HFRDY == 0
+                 * makes a fault which cannot preempt enter Lockup, without
+                 * setting HFSR.FORCED or changing pending/active state. */
+                v7m_enter_lockup(env, false);
+                if(fault_pc == NULL) {
+                    return;
+                }
+                cpu_loop_exit(env);
+            }
+            if(result == 1) {
+                /* The derived exception can preempt immediately. Preserve
+                 * LSPACT and the FP register contents, then terminate the
+                 * instruction as required by PreserveFPState(). */
+                env->exception_index = EXCP_IRQ;
+                if(fault_pc == NULL) {
+                    return;
+                }
+                cpu_loop_exit_restore(env, (uintptr_t)fault_pc, true);
+            }
+        }
+
+        bool treat_secure = env->v7m.fpccr[M_REG_COMMON] & FIELD_MASK(V7M_FPCCR, TS);
+        invalidate_vfp_regs(env, is_secure && treat_secure, is_secure && treat_secure);
+
+        /* Rule ITWPT: Arm recommends that when performing lazy Floating-point state preservation both the Secure and Non-secure
+         * FPCCR.LSPACT flags should be cleared. */
+        env->v7m.fpccr[M_REG_S] &= ~ARM_FPCCR_LSPACT_MASK;
+        env->v7m.fpccr[M_REG_NS] &= ~ARM_FPCCR_LSPACT_MASK;
+    }
+}
+
+void fp_lsp_create_context(CPUState *env)
+{
+    bool is_secure = env->secure;
+
+    /* Update the "S" flag*/
+    env->v7m.fpccr[M_REG_COMMON] = FIELD_DP32(env->v7m.fpccr[M_REG_COMMON], V7M_FPCCR, S, is_secure);
+
+    if(unlikely(need_fp_context(env))) {
+        env->v7m.control[M_REG_COMMON] |= ARM_CONTROL_FPCA_MASK;
+        if(is_secure) {
+            env->v7m.control[M_REG_COMMON] |= ARM_CONTROL_SFPA_MASK;
+        }
+        vfp_set_fpscr(env, env->v7m.fpdscr[is_secure]);
+        env->v7m.vpr = 0x0;
+    }
+}
+
+void HELPER(fp_lsp_no_context)(CPUState *env)
+{
+    fp_lsp_save_to_stack(env, GETPC());
+}
+
+void HELPER(fp_lsp)(CPUState *env)
+{
+    fp_lsp_save_to_stack(env, GETPC());
+    fp_lsp_create_context(env);
+}
+
+static inline void fpccr_update(CPUState *env, uint32_t frameptr, int original_exception)
+{
+    bool is_secure = env->secure;
+    /* Set address of the FP frame on the stack */
+    env->v7m.fpcar[is_secure] = frameptr & ARM_FPCAR_ADDRESS_MASK;
+
+    /* Mark that Lazy Floating Point preservation will happen */
+    env->v7m.fpccr[is_secure] |= FIELD_MASK(V7M_FPCCR, LSPACT);
+
+    /* TODO: Check if SP violates the current stack limit and set SPLIMVIOL accordingly */
+
+    /* Update fields to information about the current CPU state */
+    env->v7m.fpccr[M_REG_COMMON] = FIELD_DP32(env->v7m.fpccr[M_REG_COMMON], V7M_FPCCR, S, is_secure);
+    env->v7m.fpccr[is_secure] = FIELD_DP32(env->v7m.fpccr[is_secure], V7M_FPCCR, USER, in_user_mode(env));
+    env->v7m.fpccr[is_secure] = FIELD_DP32(env->v7m.fpccr[is_secure], V7M_FPCCR, THREAD, !in_handler_mode(env));
+
+    /* UpdateFPCCR() snapshots whether every fault class could have preempted
+     * the context owning this FP state. The NVIC model acknowledges an exception
+     * before stacking, so the callback evaluates the priority with the
+     * acknowledged original exception temporarily hidden. */
+    uint32_t ready_ns = tlib_nvic_get_fpccr_ready_bits(original_exception, M_REG_NS);
+    uint32_t ready_s = tlib_nvic_get_fpccr_ready_bits(original_exception, M_REG_S);
+    uint32_t common_ready_mask = FIELD_MASK(V7M_FPCCR, HFRDY) | FIELD_MASK(V7M_FPCCR, BFRDY) | FIELD_MASK(V7M_FPCCR, SFRDY) |
+                                 FIELD_MASK(V7M_FPCCR, MONRDY);
+    uint32_t banked_ready_mask = FIELD_MASK(V7M_FPCCR, MMRDY) | FIELD_MASK(V7M_FPCCR, UFRDY);
+
+    env->v7m.fpccr[M_REG_COMMON] = (env->v7m.fpccr[M_REG_COMMON] & ~common_ready_mask) | (ready_s & common_ready_mask);
+    env->v7m.fpccr[M_REG_NS] = (env->v7m.fpccr[M_REG_NS] & ~banked_ready_mask) | (ready_ns & banked_ready_mask);
+    env->v7m.fpccr[M_REG_S] = (env->v7m.fpccr[M_REG_S] & ~banked_ready_mask) | (ready_s & banked_ready_mask);
+}
+
+void v7m_set_locked_up(CPUState *env, bool locked_up)
+{
+    if(env->v7m.locked_up == locked_up) {
+        return;
+    }
+
+    env->v7m.locked_up = locked_up;
+    tlib_on_lockup_state_change(locked_up);
+}
+
+static void v7m_enter_lockup(CPUState *env, bool clear_itstate)
+{
+    if(clear_itstate) {
+        env->condexec_bits = 0;
+        env->uncached_cpsr &= ~CPSR_IT;
+    }
+
+    /* Armv8-M ARM pseudocode operation Lockup and rule RMBTM. */
+    env->regs[15] = ARMV7M_LOCKUP_PC;
+    v7m_set_locked_up(env, true);
+    env->exception_index = EXCP_LOCKUP;
+}
+
+void v7m_enter_reset_lockup(CPUState *env)
+{
+    /* Armv8-M ARM rule RBHVG and pseudocode operation TakeReset: reset-vector
+     * BusFault Lockup is in HardFault active state, but IPSR remains zero.
+     * We choose zero for the UNKNOWN state. */
+    env->regs[13] = 0;
+    env->regs[14] = UINT32_MAX;
+    env->v7m.exception = 0;
+    env->thumb = false;
+    v7m_enter_lockup(env, true);
+}
+
+static bool v7m_raise_synchronous_exception(CPUState *env, int exception)
+{
+    /* Armv8-M ARM rule RGNVS and pseudocode operations ExceptionDetails and
+     * CreateException: NVIC decides whether the exception is taken, escalated,
+     * or cannot escalate and instead causes Lockup. */
+    if(tlib_nvic_set_pending_synchronous_fault(exception) == V7M_SYNCHRONOUS_FAULT_PENDING) {
+        return true;
+    }
+
+    /* Armv8-M ARM rules RXHMT and RMBTM, corresponding to pseudocode
+     * operation Lockup: preserve ITSTATE, set the sentinel PC, and stop. */
+    v7m_enter_lockup(env, false);
+    return false;
+}
+
+static void TLIB_NORETURN v7m_raise_synchronous_exception_and_exit(CPUState *env, int exception, void *error_pc)
+{
+    if(v7m_raise_synchronous_exception(env, exception)) {
+        cpu_loop_exit_restore(env, (uintptr_t)error_pc, true);
+    } else {
+        //  Don't restore PC on lockup
+        cpu_loop_exit(env);
+    }
+}
+
+static bool v7m_exception_targets_secure(CPUState *env, uint32_t *exception)
+{
+    bool secure_target = env->secure;
+
+    if(!env->v7m.has_trustzone) {
+        return secure_target;
+    }
+
+    /* If we have TrustZone, NVIC_ITNSx determines the security state
+     * the hardware IRQ is taken to */
+    if(*exception >= ARMV7M_EXCP_HARDIRQ0 && *exception < BANKED_SECURE_EXCP_BIT) {
+        secure_target = tlib_nvic_interrupt_targets_secure(*exception);
+    } else {
+        switch(*exception) {
+            case ARMV7M_EXCP_NMI:
+            case ARMV7M_EXCP_BUS:
+                /* `AIRCR.BFHFNMINS` determines this behavior, but we store its value
+                 * within this structure, the same as for hard IRQ */
+                secure_target = tlib_nvic_interrupt_targets_secure(*exception);
+                break;
+            case ARMV7M_EXCP_HARD:
+                /* If `AIRCR.BFHFNMINS` is set to 1, HardFault is a regular banked IRQ
+                 * so nothing special here - the other HardFault will be handled automatically in the other clause
+                 * otherwise, escalate to Secure */
+                secure_target = tlib_nvic_interrupt_targets_secure(*exception);
+                /* It's negation, since it's a Non-secure target! It's as expected */
+                if(!secure_target) {
+                    goto banked_exception;
+                }
+                break;
+            /* Reset and Secure Fault are secure only */
+            case ARMV7M_EXCP_RESET:
+            case ARMV7M_EXCP_SECURE:
+                secure_target = true;
+                break;
+            /* Debug monitor (ARMV7M_EXCP_DEBUG) should be configured with `DEMCR.SDME` but since it's unimplemented
+             * we implement it as banked, to minimize side-effects
+             * Any other exception is banked too */
+            banked_exception:
+            default:
+                secure_target = (*exception & BANKED_SECURE_EXCP_BIT) > 0;
+                /* We need to clear the "SECURE" bit, so everything works correctly */
+                *exception &= ~BANKED_SECURE_EXCP_BIT;
+                break;
         }
     }
+
+    return secure_target;
+}
+
+static void v7m_acknowledge_replacement_exception(CPUState *env, int *active_exception, bool *secure_target)
+{
+    env->v7m.exception = tlib_nvic_acknowledge_irq();
+    *active_exception = env->v7m.exception;
+    tlib_assert(env->v7m.exception != 0);
+    *secure_target = v7m_exception_targets_secure(env, &env->v7m.exception);
+}
+
+static V7MSynchronousFaultResult v7m_resolve_stacking_fault(CPUState *env, int stacking_fault, int acknowledged_exception,
+                                                            int *active_exception, bool *secure_target)
+{
+    V7MSynchronousFaultResult result = tlib_nvic_set_pending_stacking_fault(stacking_fault, acknowledged_exception);
+    if(result != V7M_SYNCHRONOUS_FAULT_REPLACED) {
+        return result;
+    }
+
+    /* DerivedLateArrival() replaces the original exception without
+     * allocating another stack frame. */
+    v7m_acknowledge_replacement_exception(env, active_exception, secure_target);
+    return result;
+}
+
+static int v7m_prepare_exception_taken(CPUState *env, uint32_t *lr, bool secure_target, bool do_tailchain)
+{
+    int stack_status = 0;
+
+    if(env->v7m.has_trustzone) {
+        bool previous_exception_was_secure = (*lr & ARM_EXC_RETURN_ES_MASK) != 0;
+
+        /* RSHNX: On taking an exception, excluding tail-chaining that requires a transition from Secure to Non-secure state, the
+         * PE hardware saves Additional state context registers. Push additional state context registers when switching from
+         * Secure to Non-secure, unless a tail-chain reuses the context already on the stack. */
+        if(*lr & ARM_EXC_RETURN_S_MASK) {
+            if(secure_target) {
+                if(do_tailchain && !previous_exception_was_secure) {
+                    /* ExceptionTaken(): a tail-chain from Non-secure to
+                     * Secure over a Secure background frame reuses the
+                     * Additional state context already on the stack. Clear
+                     * DCRS so that a later return consumes it. */
+                    *lr &= ~ARM_EXC_RETURN_DCRS_MASK;
+                }
+            } else {
+                bool additional_state_already_present = do_tailchain && !previous_exception_was_secure;
+                if((*lr & ARM_EXC_RETURN_DCRS_MASK) && !additional_state_already_present) {
+                    tlib_printf(LOG_LEVEL_NOISY, "Pushing additional state context registers on stack");
+                    stack_status |= v7m_push(env, env->regs[11]);
+                    stack_status |= v7m_push(env, env->regs[10]);
+                    stack_status |= v7m_push(env, env->regs[9]);
+                    stack_status |= v7m_push(env, env->regs[8]);
+                    stack_status |= v7m_push(env, env->regs[7]);
+                    stack_status |= v7m_push(env, env->regs[6]);
+                    stack_status |= v7m_push(env, env->regs[5]);
+                    stack_status |= v7m_push(env, env->regs[4]);
+                    /* Marked as reserved in docs */
+                    stack_status |= v7m_push(env, 0xDEADBEEF);
+                    /* Push integrity signature */
+                    uint32_t integrity = INTEGRITY_SIGN;
+                    /* Set SFTC bit */
+                    integrity |= (*lr & ARM_EXC_RETURN_NFPCA_MASK) >> ARM_EXC_RETURN_NFPCA;
+                    stack_status |= v7m_push(env, integrity);
+
+                    /* On transition between security states, let's clear registers (RWBND) */
+                    for(int i = 0; i <= 12; ++i) {
+                        env->regs[i] = 0;
+                    }
+                    env->regs[14] = 0;
+                }
+                /* ExceptionTaken() restores DCRS to its default on every
+                 * transition to a Non-secure exception. */
+                *lr |= ARM_EXC_RETURN_DCRS_MASK;
+            }
+        }
+
+        *lr = deposit32(*lr, ARM_EXC_RETURN_ES, 1, secure_target);
+    }
+
+    if(arm_feature(env, ARM_FEATURE_V8)) {
+        /* We're changing v8-M mode here after we know which security state we're targeting. On v8-M SPSEL is always saved. */
+        *lr = deposit32(*lr, ARM_EXC_RETURN_SPSEL, 1, FIELD_EX32(env->v7m.control[secure_target], V7M_CONTROL, SPSEL));
+    }
+    return stack_status;
+}
+
+static void v7m_clear_active_fp_state_on_exception_entry(CPUState *env)
+{
+    /* ActivateException() clears both unbanked active FP state fields on
+     * every exception entry, including tail-chained entries. */
+    env->v7m.control[M_REG_COMMON] &= ~(ARM_CONTROL_FPCA_MASK | ARM_CONTROL_SFPA_MASK);
 }
 
 static void do_interrupt_v7m(CPUState *env)
@@ -1231,10 +1955,77 @@ static void do_interrupt_v7m(CPUState *env)
     uint32_t xpsr = xpsr_read(env);
     uint32_t lr;
     uint32_t addr;
-    int nr;
     int stack_status = 0;
+    bool secure_target = env->secure;
+    int acknowledged_exception = 0;
+    int active_exception = 0;
+    bool exception_return_tailchain = env->v7m.exception_return_tailchain;
+    uint32_t exception_return_type = env->v7m.exception_return_type;
+    env->v7m.exception_return_tailchain = false;
 
-    if(arm_feature(env, ARM_FEATURE_V8)) {
+    /* For exceptions we just mark as pending on the NVIC, and let that
+       handle it. We'll return to this function with exception_index set
+       to EXCP_IRQ when exception actually gets processed. */
+    switch(env->exception_index) {
+        case EXCP_UNALIGNED:
+            env->v7m.fault_status[env->secure] |= USAGE_FAULT_UNALIGNED;
+            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, env->secure));
+            return;
+        case EXCP_UDEF:
+            env->v7m.fault_status[env->secure] |= USAGE_FAULT_UNDEFINSTR;
+            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, env->secure));
+            return;
+        case EXCP_NOCP:
+            env->v7m.fault_status[env->secure] |= USAGE_FAULT_NOCP;
+            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, env->secure));
+            return;
+        case EXCP_INVSTATE:
+            env->v7m.fault_status[env->secure] |= USAGE_FAULT_INVSTATE;
+            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, env->secure));
+            return;
+        case EXCP_DIV_0:
+            env->v7m.fault_status[env->secure] |= USAGE_FAULT_DIVBYZERO;
+            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, env->secure));
+            return;
+        case EXCP_SWI:
+            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_SVC, env->secure));
+            return;
+        case EXCP_PREFETCH_ABORT:
+            /* Access violation */
+            env->v7m.fault_status[env->secure] |= MEM_FAULT_IACCVIOL;
+            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_MEM, env->secure));
+            return;
+        case EXCP_DATA_ABORT:
+            /* ACK faulting address and set Data acces violation */
+            env->v7m.fault_status[env->secure] |= MEM_FAULT_MMFARVALID | MEM_FAULT_DACCVIOL;
+            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_MEM, env->secure));
+            return;
+        case EXCP_BKPT:
+            /* Banked DEBUG, but it's not exactly true, see below */
+            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_DEBUG, env->secure));
+            return;
+        case EXCP_SECURE:
+            /* Secure Fault address and status bits should be set by respective routines. This only raises the fault to be handled
+             * in NVIC */
+            tlib_assert(cpu->v7m.has_trustzone);
+            v7m_raise_synchronous_exception(env, ARMV7M_EXCP_SECURE);
+            return;
+        case EXCP_BUS_FAULT:
+            v7m_raise_synchronous_exception(env, ARMV7M_EXCP_BUS);
+            return;
+        case EXCP_IRQ:
+            /* Continue the execution after the switch */
+            break;
+        default:
+            cpu_abort(env, "Unhandled exception 0x%x\n", env->exception_index);
+            return; /* Never happens.  Keep compiler happy.  */
+    }
+
+    if(exception_return_tailchain) {
+        /* TailChain() reuses the EXC_RETURN of the frame which the failed
+         * return did not consume. */
+        lr = exception_return_type;
+    } else if(arm_feature(env, ARM_FEATURE_V8)) {
         /* [31:7] PREFIX and RES1.
          *
          * All SecureExtensions bits are set to their disabled state:
@@ -1243,258 +2034,242 @@ static void do_interrupt_v7m(CPUState *env)
          * [0]: 0
          */
         lr = 0xffffffb0;
-
-        /* Mode */
-        if(env->v7m.handler_mode == 0) {
-            lr |= 1 << 3;
-        }
-
-        /* SPSEL */
-        if(env->v7m.process_sp != 0) {
-            lr |= 1 << 2;
-        }
-
-        if(env->v7m.has_trustzone) {
-            /* There are two most relevant bits here
-             * [0] ES (Exception Secure) - "The security domain the exception was taken to"
-             * so whether we will be in secure mode after taking this exception
-             * [6] S (Secure or Non-secure stack) - "Indicates whether a Secure or Non-secure stack is used to restore stack frame
-             * on exception return" so if we will return to secure or non-secure mode, when executing exception return later
-             *
-             * This will be changed later depending on:
-             * - value of NVIC_ITNSx registers for hardware IRQ
-             * - value of AIRCR.BFHFNMINS for HardFault, NMI, BusFault
-             * - for banked IRQs, the security state the PE was in when the exception was taken. We cheat a little, and use
-             * `BANKED_SECURE_EXCP` to reserve extra exception. Look at "EXCP_IRQ" for how this logic works
-             */
-            lr |= env->secure << 6;
-        }
-
     } else {
+        /* [31:7] PREFIX and RES1.
+         *
+         * SecureExtension doesn't exist on v7-M but extension's bits are still set to 1. It's the difference between v7-M and
+         * v8-M [6]: 1 [5]: 1 [0]: 1
+         */
         lr = 0xfffffff1;
-        if(env->v7m.exception == 0) {
-            lr |= 0x8;
-            lr |= (env->v7m.process_sp != 0) << 2;
+        /* We have to set SPSEL for v7-M before we'll change the mode. We're setting it only when leaving Thread mode. */
+        if(!in_handler_mode(env)) {
+            lr |= FIELD_EX32(env->v7m.control[M_REG_NS], V7M_CONTROL, SPSEL) << ARM_EXC_RETURN_SPSEL;
         }
+    }
+
+    /* Set Mode field to the current execution mode
+     * 0 - handler mode
+     * 1 - thread mode
+     */
+    if(!exception_return_tailchain && !in_handler_mode(env)) {
+        lr |= ARM_EXC_RETURN_MODE_MASK;
     }
 
     /* v7-M and v8-M share FP stack FP context active fields */
-    if(env->v7m.control[M_REG_NS] & ARM_CONTROL_FPCA_MASK) {
+    if(!exception_return_tailchain && (env->v7m.control[M_REG_COMMON] & ARM_CONTROL_FPCA_MASK)) {
         lr ^= ARM_EXC_RETURN_NFPCA_MASK;
     }
 
-    /* For exceptions we just mark as pending on the NVIC, and let that
-       handle it.  */
-    /* TODO: Need to escalate if the current priority is higher than the
-       one we're raising.  */
-    switch(env->exception_index) {
-        case EXCP_UDEF:
-            tlib_nvic_set_pending_irq(env->secure ? BANKED_SECURE_EXCP(ARMV7M_EXCP_USAGE) : ARMV7M_EXCP_USAGE);
-            env->v7m.fault_status[env->secure] |= USAGE_FAULT_UNDEFINSTR;
-            return;
-        case EXCP_NOCP:
-            tlib_nvic_set_pending_irq(env->secure ? BANKED_SECURE_EXCP(ARMV7M_EXCP_USAGE) : ARMV7M_EXCP_USAGE);
-            env->v7m.fault_status[env->secure] |= USAGE_FAULT_NOCP;
-            return;
-        case EXCP_INVSTATE:
-            tlib_nvic_set_pending_irq(env->secure ? BANKED_SECURE_EXCP(ARMV7M_EXCP_USAGE) : ARMV7M_EXCP_USAGE);
-            env->v7m.fault_status[env->secure] |= USAGE_FAULT_INVSTATE;
-            return;
-        case EXCP_SWI:
-            tlib_nvic_set_pending_irq(env->secure ? BANKED_SECURE_EXCP(ARMV7M_EXCP_SVC) : ARMV7M_EXCP_SVC);
-            return;
-        case EXCP_PREFETCH_ABORT:
-            /* Access violation */
-            env->v7m.fault_status[env->secure] |= MEM_FAULT_IACCVIOL;
-            tlib_nvic_set_pending_irq(env->secure ? BANKED_SECURE_EXCP(ARMV7M_EXCP_MEM) : ARMV7M_EXCP_MEM);
-            return;
-        case EXCP_DATA_ABORT:
-            /* ACK faulting address and set Data acces violation */
-            env->v7m.fault_status[env->secure] |= MEM_FAULT_MMARVALID | MEM_FAULT_DACCVIOL;
-            tlib_nvic_set_pending_irq(env->secure ? BANKED_SECURE_EXCP(ARMV7M_EXCP_MEM) : ARMV7M_EXCP_MEM);
-            return;
-        case EXCP_BKPT:
-            nr = lduw_code(env->regs[15]) & 0xff;
-            if(nr == 0xab) {
-                env->regs[15] += 2;
-                env->regs[0] = tlib_do_semihosting();
-                return;
-            }
-            /* Banked DEBUG, but it's not exactly true, see below */
-            tlib_nvic_set_pending_irq(env->secure ? BANKED_SECURE_EXCP(ARMV7M_EXCP_DEBUG) : ARMV7M_EXCP_DEBUG);
-            return;
-        case EXCP_SECURE:
-            /* Secure Fault address and status bits should be set by respective routines. This only raises the fault to be handled
-             * in NVIC */
-            tlib_assert(cpu->v7m.has_trustzone);
-            tlib_nvic_set_pending_irq(ARMV7M_EXCP_SECURE);
-            return;
-        case EXCP_IRQ:
-            env->v7m.exception = tlib_nvic_acknowledge_irq();
-            if(env->v7m.exception == 0) {
-                //  We were notified of an IRQ but there isn't one anymore - this can happen if the interrupt was triggered right
-                //  before an instruction (eg. a write to BASEPRI) that makes us ignore the interrupt
-                tlib_printf(LOG_LEVEL_DEBUG, "Spurious NVIC IRQ ignored");
-                return;
-            }
-            if(env->v7m.has_trustzone) {
-                /* If we have TrustZone, NVIC_ITNSx determines the security state
-                 * the hardware IRQ is taken to */
-                bool secure_target = env->secure;
-                if(env->v7m.exception >= ARMV7M_EXCP_HARDIRQ0 && env->v7m.exception < BANKED_SECURE_EXCP_BIT) {
-                    secure_target = tlib_nvic_interrupt_targets_secure(env->v7m.exception);
-                } else {
-                    switch(env->v7m.exception) {
-                        case ARMV7M_EXCP_NMI:
-                        case ARMV7M_EXCP_BUS:
-                            /* `AIRCR.BFHFNMINS` determines this behavior, but we store its value
-                             * within this structure, the same as for hard IRQ */
-                            secure_target = tlib_nvic_interrupt_targets_secure(env->v7m.exception);
-                            break;
-                        case ARMV7M_EXCP_HARD:
-                            /* If `AIRCR.BFHFNMINS` is set to 1, HardFault is a regular banked IRQ
-                             * so nothing special here - the other HardFault will be handled automatically in the other clause
-                             * otherwise, escalate to Secure */
-                            secure_target = tlib_nvic_interrupt_targets_secure(env->v7m.exception);
-                            /* It's negation, since it's a Non-secure target! It's as expected */
-                            if(!secure_target) {
-                                goto banked_exception;
-                            }
-                            break;
-                        /* Reset and Secure Fault are secure only */
-                        case ARMV7M_EXCP_RESET:
-                        case ARMV7M_EXCP_SECURE:
-                            secure_target = true;
-                            break;
-                        /* Debug monitor (ARMV7M_EXCP_DEBUG) should be configured with `DEMCR.SDME` but since it's unimplemented
-                         * we implement it as banked, to minimize side-effects
-                         * Any other exception is banked too */
-                        banked_exception:
-                        default:
-                            secure_target = (env->v7m.exception & BANKED_SECURE_EXCP_BIT) > 0;
-                            /* We need to clear the "SECURE" bit, so everything works correctly */
-                            env->v7m.exception &= ~BANKED_SECURE_EXCP_BIT;
-                            break;
-                    }
-                }
-                lr |= deposit32(lr, 0, 1, secure_target);
-            }
-            break;
-        default:
-            cpu_abort(env, "Unhandled exception 0x%x\n", env->exception_index);
-            return; /* Never happens.  Keep compiler happy.  */
+    env->v7m.exception = tlib_nvic_acknowledge_irq();
+    acknowledged_exception = env->v7m.exception;
+    active_exception = acknowledged_exception;
+    if(env->v7m.exception == 0) {
+        //  We were notified of an IRQ but there isn't one anymore - this can happen if the interrupt was triggered right
+        //  before an instruction (eg. a write to BASEPRI) that makes us ignore the interrupt
+        tlib_printf(LOG_LEVEL_DEBUG, "Spurious NVIC IRQ ignored");
+        return;
     }
-
-    env->v7m.handler_mode = true;
-    env->condexec_bits = 0;
-
-    /* Align stack pointer.  */
-    /* ??? Should do this if Configuration Control Register
-       STACKALIGN bit is set or extended frame is being pushed.  */
-    if(env->regs[13] & 4) {
-        env->regs[13] -= 4;
-        xpsr |= 0x200;
-    }
-    xpsr |= env->v7m.control[M_REG_NS] & ARM_CONTROL_SFPA_MASK ? RETPSR_SFPA : 0;
-
-    /* Push extended frame  */
-    if(env->v7m.control[M_REG_NS] & ARM_CONTROL_FPCA_MASK) {
-        env->v7m.control[M_REG_NS] &= ~ARM_CONTROL_FPCA_MASK;
-        env->v7m.control[M_REG_NS] &= ~ARM_CONTROL_SFPA_MASK;
-        if(fpccr_read(env, env->secure) & ARM_FPCCR_LSPEN_MASK) {
-            /* Set lazy FP state preservation  */
-            env->v7m.fpccr[env->secure] |= ARM_FPCCR_LSPACT_MASK;
-            env->regs[13] -= fp_get_reservation_size(env);
-            env->v7m.fpcar[env->secure] = env->regs[13];
-        } else {
-            if(~env->vfp.xregs[ARM_VFP_FPEXC] & ARM_VFP_FPEXC_FPUEN_MASK) {
-                /* FPU is disabled, revert SP and raise Usage Fault  */
-                if(xpsr & 0x200) {
-                    env->regs[13] |= 4;
-                }
-                env->exception_index = EXCP_UDEF;
-                cpu_loop_exit(env);
-            }
-
-            if(arm_feature(env, ARM_FEATURE_V8)) {
-                if(env->secure && (env->v7m.fpccr[env->secure] & ARM_FPCCR_TS_MASK) > 0) {
-                    for(int i = 15; i >= 8; --i) {
-                        v7m_push(env, env->vfp.regs[i] >> 32);
-                        v7m_push(env, env->vfp.regs[i]);
-                    }
-                }
-            }
-            /* Reserved for MVE VPR register, UNKNOWN if not implemented */
-            v7m_push(env, 0xBADCAFEE);
-            uint32_t fpscr = vfp_get_fpscr(env);
-            v7m_push(env, fpscr);
-
-            for(int i = 7; i >= 0; i--) {
-                /* We need to swap low and high register parts, to pop them correctly on state restore.
-                 * The state can be restored on excp exit, or by specific load instructions */
-                v7m_push(env, env->vfp.regs[i] >> 32);
-                v7m_push(env, env->vfp.regs[i]);
-            }
-            /* Set default values from FPDSCR to FPSCR in new context */
-            vfp_set_fpscr(env, (fpscr & ~ARM_FPDSCR_VALUES_MASK) | (env->v7m.fpdscr[env->secure] & ARM_FPDSCR_VALUES_MASK));
-        }
-    }
-    /* Switch to the handler mode.  */
-    stack_status |= v7m_push(env, xpsr);
-    stack_status |= v7m_push(env, env->regs[15]);
-    stack_status |= v7m_push(env, env->regs[14]);
-    stack_status |= v7m_push(env, env->regs[12]);
-    stack_status |= v7m_push(env, env->regs[3]);
-    stack_status |= v7m_push(env, env->regs[2]);
-    stack_status |= v7m_push(env, env->regs[1]);
-    stack_status |= v7m_push(env, env->regs[0]);
 
     if(env->v7m.has_trustzone) {
-        /* RSHNX: On taking an exception, excluding tail-chaining that requires a transition from Secure to Non-secure state, the
-         * PE hardware saves Additional state context registers. We don't do tail-chaining at all in our implementation. Push
-         * additional state context registers, when switching from Secure to Non-secure */
-        if(cpu->secure && (lr & 1) == 0) {
-            tlib_printf(LOG_LEVEL_NOISY, "Pushing additional state context registers on stack");
-            stack_status |= v7m_push(env, env->regs[11]);
-            stack_status |= v7m_push(env, env->regs[10]);
-            stack_status |= v7m_push(env, env->regs[9]);
-            stack_status |= v7m_push(env, env->regs[8]);
-            stack_status |= v7m_push(env, env->regs[7]);
-            stack_status |= v7m_push(env, env->regs[6]);
-            stack_status |= v7m_push(env, env->regs[5]);
-            stack_status |= v7m_push(env, env->regs[4]);
-            /* Marked as reserved in docs */
-            stack_status |= v7m_push(env, 0xDEADBEEF);
-            /* Push integrity signature */
-            uint32_t integrity = INTEGRITY_SIGN;
-            /* Set SFTC bit */
-            integrity |= (lr & ARM_EXC_RETURN_NFPCA_MASK) >> ARM_EXC_RETURN_NFPCA;
-            stack_status |= v7m_push(env, integrity);
-
-            /* On transition between security states, let's clear registers (RWBND) */
-            for(int i = 0; i < 12; ++i) {
-                env->regs[i] = 0;
-            }
-            env->regs[14] = 0;
+        /* There are two most relevant bits here
+         * [0] ES (Exception Secure) - "The security domain the exception was taken to"
+         * so whether we will be in secure mode after taking this exception
+         * [6] S (Secure or Non-secure stack) - "Indicates whether a Secure or Non-secure stack is used to restore stack frame
+         * on exception return" so if we will return to secure or non-secure mode, when executing exception return later
+         *
+         * This will be changed later depending on:
+         * - value of NVIC_ITNSx registers for hardware IRQ
+         * - value of AIRCR.BFHFNMINS for HardFault, NMI, BusFault
+         * - for banked IRQs, the security state the PE was in when the exception was taken. We cheat a little, and use
+         * `BANKED_SECURE_EXCP` to reserve extra exception. Look at "EXCP_IRQ" for how this logic works
+         */
+        if(!exception_return_tailchain) {
+            lr |= env->secure << ARM_EXC_RETURN_S;
         }
 
-        tlib_printf(LOG_LEVEL_NOISY, "Loading to LR, while entering exception with TrustZone, value 0x%" PRIx32, lr);
-        switch_v7m_security_state(env, lr & 1);
+        secure_target = v7m_exception_targets_secure(env, &env->v7m.exception);
     }
-    switch_v7m_sp(env, 0);
+
+    env->condexec_bits = 0;
+    env->v7m.exception_phase = V7M_EXCEPTION_PHASE_STACKING;
+    env->v7m.exception_phase_fault = 0;
+
+    if(!exception_return_tailchain) {
+        /* Align stack pointer.  */
+        /* ??? Should do this if Configuration Control Register
+           STACKALIGN bit is set or extended frame is being pushed.  */
+        if(env->regs[13] & 4) {
+            env->regs[13] -= 4;
+            xpsr |= 0x200;
+        }
+        xpsr |= env->v7m.control[M_REG_COMMON] & ARM_CONTROL_SFPA_MASK ? RETPSR_SFPA : 0;
+
+        /* Push extended frame  */
+        if(env->v7m.control[M_REG_COMMON] & ARM_CONTROL_FPCA_MASK) {
+            env->v7m.control[M_REG_COMMON] &= ~ARM_CONTROL_FPCA_MASK;
+            env->v7m.control[M_REG_COMMON] &= ~ARM_CONTROL_SFPA_MASK;
+            if(fpccr_read(env, env->secure) & ARM_FPCCR_LSPEN_MASK) {
+                /* Set lazy FP state preservation  */
+                env->regs[13] -= fp_get_reservation_size(env);
+                fpccr_update(env, env->regs[13], acknowledged_exception);
+            } else {
+                if(~env->vfp.xregs[ARM_VFP_FPEXC] & ARM_VFP_FPEXC_FPUEN_MASK) {
+                    /* FPU is disabled, revert SP and raise Usage Fault  */
+                    if(xpsr & 0x200) {
+                        env->regs[13] |= 4;
+                    }
+                    env->v7m.exception_phase = V7M_EXCEPTION_PHASE_NONE;
+                    env->v7m.exception_phase_fault = 0;
+                    env->exception_index = EXCP_UDEF;
+                    cpu_loop_exit(env);
+                }
+
+                bool push_callee_frame = (env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_TS_MASK) > 0;
+                if(arm_feature(env, ARM_FEATURE_V8)) {
+                    if(push_callee_frame) {
+                        for(int i = 15; i >= 8; --i) {
+                            v7m_push(env, env->vfp.regs[i] >> 32);
+                            v7m_push(env, env->vfp.regs[i]);
+                        }
+                    }
+                }
+
+                if(arm_feature(env, ARM_FEATURE_MVE)) {
+                    v7m_push(env, env->v7m.vpr);
+                } else {
+                    /* Write UNKNOWN if MVE is not implemented */
+                    v7m_push(env, 0xBADCAFEE);
+                }
+
+                uint32_t fpscr = vfp_get_fpscr(env);
+                v7m_push(env, fpscr);
+
+                for(int i = 7; i >= 0; i--) {
+                    /* We need to swap low and high register parts, to pop them correctly on state restore.
+                     * The state can be restored on excp exit, or by specific load instructions */
+                    v7m_push(env, env->vfp.regs[i] >> 32);
+                    v7m_push(env, env->vfp.regs[i]);
+                }
+
+                invalidate_vfp_regs(env, push_callee_frame, push_callee_frame);
+            }
+        }
+        /* Switch to the handler mode.  */
+        stack_status |= v7m_push(env, xpsr);
+        stack_status |= v7m_push(env, env->regs[15]);
+        stack_status |= v7m_push(env, env->regs[14]);
+        stack_status |= v7m_push(env, env->regs[12]);
+        stack_status |= v7m_push(env, env->regs[3]);
+        stack_status |= v7m_push(env, env->regs[2]);
+        stack_status |= v7m_push(env, env->regs[1]);
+        stack_status |= v7m_push(env, env->regs[0]);
+    }
+
+    int stacking_fault = env->v7m.exception_phase_fault;
+    tlib_assert(!stack_status || stacking_fault != 0);
+    env->v7m.exception_phase_fault = 0;
+    bool ignore_followup_stacking_faults = false;
+    bool lockup_after_exception_taken = false;
+    bool exception_taken_tailchain = exception_return_tailchain;
+
+    if(stacking_fault != 0) {
+        /* PushStack() precedes ExceptionTaken(). Resolve its derived fault
+         * first, so Additional state is prepared for the exception that
+         * DerivedLateArrival() actually selects, not the original
+         * exception. Any later nonterminal stacking fault is ignored by the
+         * IgnoreFaults_STACK/ALL mode used for forward progress. */
+        V7MSynchronousFaultResult stacking_fault_result =
+            v7m_resolve_stacking_fault(env, stacking_fault, acknowledged_exception, &active_exception, &secure_target);
+        ignore_followup_stacking_faults = true;
+        exception_taken_tailchain = false;
+        if(stacking_fault_result == V7M_SYNCHRONOUS_FAULT_LOCKUP) {
+            /* Rules RVKTX and RGJJG: enter the original exception with
+             * faults ignored before entering Lockup at its priority. */
+            lockup_after_exception_taken = true;
+        }
+    }
+
+    int exception_taken_stack_status = v7m_prepare_exception_taken(env, &lr, secure_target, exception_taken_tailchain);
+    int exception_taken_stacking_fault = env->v7m.exception_phase_fault;
+    tlib_assert(!exception_taken_stack_status || exception_taken_stacking_fault != 0);
+    env->v7m.exception_phase_fault = 0;
+
+    if(exception_taken_stacking_fault != 0 && !ignore_followup_stacking_faults) {
+        /* A PushCalleeStack() failure occurs within ExceptionTaken(), so
+         * DerivedLateArrival() re-enters ExceptionTaken() as a tail-chain
+         * using the LR value already finalized for the original exception. */
+        V7MSynchronousFaultResult stacking_fault_result = v7m_resolve_stacking_fault(
+            env, exception_taken_stacking_fault, acknowledged_exception, &active_exception, &secure_target);
+        if(stacking_fault_result == V7M_SYNCHRONOUS_FAULT_LOCKUP) {
+            lockup_after_exception_taken = true;
+        }
+
+        v7m_prepare_exception_taken(env, &lr, secure_target, true);
+        env->v7m.exception_phase_fault = 0;
+    }
+
+    env->v7m.exception_phase = V7M_EXCEPTION_PHASE_NONE;
+    if(env->v7m.has_trustzone) {
+        tlib_printf(LOG_LEVEL_NOISY, "Loading to LR, while entering exception with TrustZone, value 0x%" PRIx32, lr);
+        switch_v7m_security_state(env, secure_target);
+    }
+    switch_v7m_sp(env, false);
+    v7m_clear_active_fp_state_on_exception_entry(env);
 
     env->uncached_cpsr &= ~CPSR_IT;
 
-    find_pending_irq_if_primask_unset(env);
+    refresh_pending_irq();
 
     env->regs[14] = lr;
-    addr = ldl_phys(env->v7m.vecbase[env->secure] + env->v7m.exception * 4);
-    env->regs[15] = addr & 0xfffffffe;
-    env->thumb = addr & 1;
-    if(stack_status) {
-        do_v7m_exception_exit(env);
-        env->exception_index = EXCP_DATA_ABORT;
-        do_interrupt_v7m(env);
+
+    while(true) {
+        env->v7m.exception_phase = V7M_EXCEPTION_PHASE_VECTOR_READ;
+        /* TODO: Vector[] uses MemA_with_priv_security(AccType_VECTABLE), so
+         * this access should eventually pass through SAU/IDAU validation as
+         * well. */
+        addr = ldl_phys(env->v7m.vecbase[env->secure] + env->v7m.exception * 4);
+        int vector_fault = env->v7m.exception_phase_fault;
+        env->v7m.exception_phase = V7M_EXCEPTION_PHASE_NONE;
+        env->v7m.exception_phase_fault = 0;
+
+        if(vector_fault == 0) {
+            env->regs[15] = addr & 0xfffffffe;
+            env->thumb = addr & 1;
+            if(lockup_after_exception_taken) {
+                v7m_enter_lockup(env, true);
+            }
+            break;
+        }
+
+        /* Rule RCTKP and DerivedLateArrival(): a vector bus error is a
+         * terminal VECTTBL HardFault. Rule RDXYK targets it to the Security
+         * state of the exception whose vector was read. */
+        bool vector_fault_targets_secure = secure_target;
+        V7MSynchronousFaultResult vector_fault_result =
+            tlib_nvic_set_pending_vector_fault(vector_fault_targets_secure, active_exception, lockup_after_exception_taken);
+        if(lockup_after_exception_taken) {
+            /* DerivedLateArrival() calls ExceptionTaken(IgnoreFaults_ALL)
+             * before Lockup, so the ignored vector error still records
+             * HFSR.VECTTBL without creating another derived exception. */
+            tlib_assert(vector_fault_result == V7M_SYNCHRONOUS_FAULT_IGNORED);
+            v7m_enter_lockup(env, true);
+            break;
+        }
+        if(vector_fault_result == V7M_SYNCHRONOUS_FAULT_LOCKUP) {
+            v7m_enter_lockup(env, true);
+            break;
+        }
+
+        tlib_assert(vector_fault_result == V7M_SYNCHRONOUS_FAULT_REPLACED);
+        v7m_acknowledge_replacement_exception(env, &active_exception, &secure_target);
+        if(env->v7m.has_trustzone) {
+            v7m_prepare_exception_taken(env, &lr, secure_target, true);
+            env->v7m.exception_phase_fault = 0;
+            switch_v7m_security_state(env, secure_target);
+        }
+        switch_v7m_sp(env, false);
+        v7m_clear_active_fp_state_on_exception_entry(env);
+        env->regs[14] = lr;
     }
 
     arm_announce_stack_change();
@@ -1523,19 +2298,6 @@ static void do_interrupt_normal(CPUState *env)
             }
             break;
         case EXCP_SWI:
-            /* Check for semihosting interrupt.  */
-            if(env->thumb) {
-                mask = lduw_code(env->regs[15] - 2) & 0xff;
-            } else {
-                mask = ldl_code(env->regs[15] - 4) & 0xffffff;
-            }
-            /* Only intercept calls from privileged modes, to provide some
-               semblance of security.  */
-            if(((mask == 0x123456 && !env->thumb) || (mask == 0xab && env->thumb)) &&
-               (env->uncached_cpsr & CPSR_M) != ARM_CPU_MODE_USR) {
-                env->regs[0] = tlib_do_semihosting();
-                return;
-            }
             new_mode = ARM_CPU_MODE_SVC;
             addr = 0x08;
             mask = CPSR_I;
@@ -1543,13 +2305,6 @@ static void do_interrupt_normal(CPUState *env)
             offset = 0;
             break;
         case EXCP_BKPT:
-            /* See if this is a semihosting syscall.  */
-            mask = lduw_code(env->regs[15]) & 0xff;
-            if(mask == 0xab && (env->uncached_cpsr & CPSR_M) != ARM_CPU_MODE_USR) {
-                env->regs[15] += 2;
-                env->regs[0] = tlib_do_semihosting();
-                return;
-            }
             env->cp15.c5_insn = 2;
             /* Go to prefetch abort.  */
             goto case_EXCP_PREFETCH_ABORT;
@@ -1620,9 +2375,19 @@ static void do_interrupt_normal(CPUState *env)
 }
 #endif
 
+void do_semihosting(CPUState *env)
+{
+    env->regs[0] = tlib_do_semihosting();
+}
+
 /* Handle a CPU exception.  */
 void do_interrupt(CPUState *env)
 {
+    if(env->exception_index == EXCP_SEMIHOST) {
+        do_semihosting(env);
+        return;
+    }
+
     if(env->interrupt_begin_callback_enabled) {
         tlib_on_interrupt_begin(env->exception_index);
     }
@@ -2060,10 +2825,11 @@ static int get_phys_addr_mpu(CPUState *env, uint32_t address, int access_type, i
 {
     int n;
     uint32_t base;
-    uint32_t size;
+    uint32_t width;
     uint32_t mask;
     uint32_t perms;
     bool page_contains_mpu_region = false;
+    bool page_cannot_be_cached = false;
 
     *phys_ptr = address;
     *prot = 0;
@@ -2082,59 +2848,84 @@ static int get_phys_addr_mpu(CPUState *env, uint32_t address, int access_type, i
                             "Encountered MPU region size smaller than 32bytes, this is an unpredictable setting!");
                 continue;
             default:
-                size = ((env->cp15.c6_size_and_enable[n] & MPU_SIZE_FIELD_MASK) >> 1) + 1;
+                width = ((env->cp15.c6_size_and_enable[n] & MPU_SIZE_FIELD_MASK) >> 1) + 1;
                 break;
         }
 
         base = env->cp15.c6_base_address[n];
-        mask = (1ull << size) - 1;
+        mask = (1ull << width) - 1;
         if(base & mask) {
             //  The ARMv7 reference manual specifies that memory regions should be naturally alligned, otherwise the
             //  behavior is `UNPREDICTABLE` However some hardware implementations (e.g. NXP S32K388) ignore the lower bits,
             //  forcing alignment. Since some versions of NXP's SDK rely on this behavior we emulate it here.
-            tlib_printf(LOG_LEVEL_DEBUG, "Base address 0x%x is not naturally aligned for size 0x%x, adjusting to 0x%x", base,
-                        size, base & (~mask));
+            //
+            //  The warning is logged once per reset as this code runs on every TLB fill.
+            if(!env->mpu_unaligned_base_warned) {
+                env->mpu_unaligned_base_warned = true;
+                tlib_printf(LOG_LEVEL_WARNING,
+                            "MPU region base address 0x%x is not naturally aligned for size 0x%" PRIx64 ", adjusting to 0x%x. "
+                            "This is UNPREDICTABLE in ARMv7, verify that your platform ignores the lower bits like NXP S32K388",
+                            width, (uint64_t)mask + 1, base & (~mask));
+            }
             base = base & (~mask);
         }
 
         if((address & TARGET_PAGE_MASK) == (base & TARGET_PAGE_MASK)) {
             page_contains_mpu_region = true;
+
+            if(width < TARGET_PAGE_BITS) {
+                //  Targeted page contains a region which does not span the entire page,
+                //  making it impossible to describe with one permission bit set.
+                page_cannot_be_cached = true;
+            }
         }
 
         /* Check if the region is enabled */
         if(address >= base && address <= base + mask) {
-            /* Check subregions, only if region size is equal to or bigger than 256 bytes (region size = 2^size) */
-            if(size >= 8) {
+            /* Check subregions, only if region size is equal to or bigger than 256 bytes (region size = 2^width) */
+            if(width >= 8) {
                 if(!page_with_address_is_fully_covered_by_consistent_mpu_subregions(env->cp15.c6_subregion_disable[n], base,
-                                                                                    1 << size, address)) {
-                    /* MPU subregions with the same state (enabled/disabled) don't cover the whole page.
-                     * Setting page size != TARGET_PAGE_SIZE effectively makes the tlb page entry one-shot:
-                     * Thanks to this every access to this page will be verified against MPU.
-                     */
-                    *page_size = 0;
+                                                                                    1 << width, address)) {
+                    //  MPU subregions with the same state (enabled/disabled) don't cover the whole page.
+                    page_cannot_be_cached = true;
                 }
-                if(env->cp15.c6_subregion_disable[n] & (1 << get_mpu_subregion_number(base, size, address))) {
+                if(env->cp15.c6_subregion_disable[n] & (1 << get_mpu_subregion_number(base, width, address))) {
                     /* Subregion containing this address is disabled, try to match this address to a different region. */
                     continue;
                 }
             } else {
                 /* The page is not fully covered by a single MPU region */
-                *page_size = 0;
+                page_cannot_be_cached = true;
             }
 
             break;
         }
     }
 
+    if(page_cannot_be_cached) {
+        //  Setting page size != TARGET_PAGE_SIZE effectively makes the tlb page entry one-shot:
+        //  Thanks to this every access to this page will be verified against MPU.
+        *page_size = 0;
+    }
+
     if(n < 0) {  //  background fault
         int background_result;
-        if(arm_feature(env, ARM_FEATURE_PMSA)) {
+#ifdef TARGET_PROTO_ARM_M
+        if(is_user && unlikely(env->v7m.ccr[env->secure] & FIELD_MASK(V7M_CCR, USERSETMPEND)) &&
+           tlib_nvic_is_stir_address(address)) {
+            *prot = PAGE_READ | PAGE_WRITE;
+            background_result = !(*prot & (1 << access_type));
+            //  Unlike other background faults, this one isn't bigger than a page
+            *page_size = 0;
+        } else
+#endif
+            if(arm_feature(env, ARM_FEATURE_PMSA)) {
             if(is_user || !(env->cp15.c1_sys & (1 << 17 /* BR, Background Region */))) {
                 background_result = MPU_BACKGROUND_FAULT;
             } else {
                 background_result = pmsav7_check_default_mapping(address, prot, access_type);
             }
-        } else if(!is_user) {
+        } else if(!is_user && MPU_PRIVDEFENA(env->cp15.c1_sys)) {
             background_result = cortexm_check_default_mapping(address, prot, access_type);
         } else {
             background_result = TRANSLATE_FAIL;
@@ -2210,11 +3001,14 @@ static int get_phys_addr_mpu(CPUState *env, uint32_t address, int access_type, i
 static int cortexm_check_default_mapping_v8(uint32 address)
 {
     switch(address) {
-        case 0x00000000 ... 0x7FFFFFFF:
+        //  Code, SRAM, RAM
+        case 0x00000000 ... 0x3FFFFFFF:
+        case 0x60000000 ... 0x9FFFFFFF:
             return PAGE_READ | PAGE_WRITE | PAGE_EXEC;
             break;
-        //  Devices
-        case 0x80000000 ... 0xFFFFFFFF:
+        //  Peripheral, External device, System (XN)
+        case 0x40000000 ... 0x5FFFFFFF:
+        case 0xA0000000 ... 0xFFFFFFFF:
             return PAGE_READ | PAGE_WRITE;
             break;
         default:
@@ -2522,22 +3316,17 @@ static inline void pmsav8_get_security_attribution(CPUState *env, uint32_t addre
         if(applies_to_whole_page != NULL) {
             *applies_to_whole_page = false;
         }
-    } else if(pmsav8_idau_try_get_region(env, address, idau_region, &idau_attribution, applies_to_whole_page)) {
-        //  Make sure last byte accessed belongs to the same region.
-        tlib_assert(access_end_address <= pmsav8_idau_sau_get_region_limit(env->idau.rlar[*idau_region]));
-
-        *idau_valid = true;
     } else {
-        return;
+        *idau_valid = pmsav8_idau_try_get_region(env, address, idau_region, &idau_attribution, applies_to_whole_page);
+        //  Make sure last byte accessed belongs to the same region.
+        tlib_assert(!*idau_valid || access_end_address <= pmsav8_idau_sau_get_region_limit(env->idau.rlar[*idau_region]));
     }
     //  More restrictive IDAU attribution overrides SAU attribution.
     *attribution = attribution_get_more_secure(idau_attribution, *attribution);
 }
 
-#define PMSA_ENABLED(ctrl)    ((ctrl & 0b001))
-#define PMSA_PRIVDEFENA(ctrl) ((ctrl & 0b100))
-#define PMSA_AP_PRIVONLY(ap)  ((ap & 0b01) == 0)
-#define PMSA_AP_READONLY(ap)  ((ap & 0b10) != 0)
+#define PMSA_AP_PRIVONLY(ap) ((ap & 0b01) == 0)
+#define PMSA_AP_READONLY(ap) ((ap & 0b10) != 0)
 
 //  Returns `TRANSLATE_SUCCESS` in case access is valid and `TRANSLATE_FAILURE` otherwise.
 //  MPU region matched is valid in both cases if different than `PMSA_MPU_REGION_INVALID`.
@@ -2548,7 +3337,7 @@ static inline int pmsav8_check_access_with_region(CPUState *env, uint32_t addres
     bool applies_to_whole_page = true;
     bool hit;
     bool multiple_regions = false;
-    bool mpu_enabled = PMSA_ENABLED(env->pmsav8[secure].ctrl);
+    bool mpu_enabled = MPU_ENABLED(env->pmsav8[secure].ctrl);
 
     *prot = 0;
     *resolved_region = PMSA_MPU_REGION_INVALID;
@@ -2589,7 +3378,7 @@ static inline int pmsav8_check_access_with_region(CPUState *env, uint32_t addres
          * - MPU disabled: for all accesses
          * - MPU enabled: for privileged accesses if default memory map is enabled (PRIVDEFENA)
          */
-        if(!mpu_enabled || (!is_user && PMSA_PRIVDEFENA(env->pmsav8[secure].ctrl))) {
+        if(!mpu_enabled || (!is_user && MPU_PRIVDEFENA(env->pmsav8[secure].ctrl))) {
             *prot = cortexm_check_default_mapping_v8(address);
         } else {
             goto do_fault;
@@ -2631,28 +3420,59 @@ static inline int pmsav8_check_access(CPUState *env, uint32_t address, bool secu
     return pmsav8_check_access_with_region(env, address, secure, access_type, is_user, prot, page_size, &region);
 }
 
+/* Must be in sync with CortexM.StateBits.
+Semihosting bit is not set by tlib.
+It is automatically added by Renode when
+semihosting access is performed on behalf of the CPU.
+*/
+union cpu_transaction_state {
+    uint64_t value;
+    struct {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        unsigned char padding[7];
+        unsigned char : 4;
+        /*  3 */ bool semihosting : 1;
+        /*  2 */ bool bus_secure : 1;
+        /*  1 */ bool secure : 1;
+        /*  0 */ bool privileged : 1;
+#else
+        /*  0 */ bool privileged : 1;
+        /*  1 */ bool secure : 1;
+        /*  2 */ bool bus_secure : 1;
+        /*  3 */ bool semihosting : 1;
+#endif
+    } flags;
+};
+
+//  Assert expected size of cpu_transaction_state structure.
+static_assert(sizeof(union cpu_transaction_state) == 8, "cpu_transaction_state should fit in uint64_t");
+
+//  Assert expected layout of cpu_transaction_state on the bit-level.
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__INTEL_LLVM_COMPILER)
+#define ATTR_FORCE_OPT __attribute__((optimize("O2")))
+#else
+#define ATTR_FORCE_OPT
+#endif
+
+extern void bad_bitfield_layout(void) __attribute__((error("unexpected bit-field layout")));
+
+static __attribute__((used)) ATTR_FORCE_OPT void check_bitfield_layout(void)
+{
+    union cpu_transaction_state u = { .value = 0 };
+
+    u.flags.bus_secure = true;
+
+    if(__builtin_constant_p(u.value) && u.value != 4) {
+        bad_bitfield_layout();
+    }
+}
+
 uint64_t cpu_get_state_for_memory_transaction(CPUState *env, target_ulong addr, int access_type)
 {
     bool idau_valid, sau_valid;
     int idau_region, sau_region;
     enum security_attribution attribution;
-    union {
-        uint64_t value;
-        struct {
-            /* Must be in sync with CortexM.StateBits */
-#if HOST_WORDS_BIGENDIAN
-            uint64_t : 61;
-            /*  2 */ bool bus_secure : 1;
-            /*  1 */ bool secure : 1;
-            /*  0 */ bool privileged : 1;
-#else
-            /*  0 */ bool privileged : 1;
-            /*  1 */ bool secure : 1;
-            /*  2 */ bool bus_secure : 1;
-            uint64_t : 61;
-#endif
-        } flags;
-    } state = { .value = 0 };
+    union cpu_transaction_state state = { .value = 0 };
     pmsav8_get_security_attribution(env, addr, env->secure, access_type, /* access_width: */ 1, &idau_valid, &idau_region,
                                     &sau_valid, &sau_region, &attribution, /* applies_to_whole_page: */ NULL);
     state.flags.privileged = in_privileged_mode(env);
@@ -2671,13 +3491,13 @@ uint64_t cpu_get_state_for_memory_transaction(CPUState *env, target_ulong addr, 
 
 #ifdef TARGET_PROTO_ARM_M
 static inline bool pmsav8_check_security_attribution(CPUState *env, uint32_t address, bool is_secure, int access_type,
-                                                     bool suppress_faults, uint32_t *page_size, int *allowed_permissions)
+                                                     bool suppress_faults, uint32_t *page_size, int *allowed_permissions,
+                                                     enum security_attribution *attribution)
 {
     bool idau_valid, sau_valid, applies_to_whole_page = true;
     int idau_region, sau_region;
-    enum security_attribution attribution;
     pmsav8_get_security_attribution(env, address, is_secure, access_type, /* access_width */ 1, &idau_valid, &idau_region,
-                                    &sau_valid, &sau_region, &attribution, &applies_to_whole_page);
+                                    &sau_valid, &sau_region, attribution, &applies_to_whole_page);
     *page_size = applies_to_whole_page ? TARGET_PAGE_SIZE : PMSAV8_IDAU_SAU_REGION_GRANULARITY_B;
 
     uint32_t fault_status = 0;
@@ -2687,7 +3507,7 @@ static inline bool pmsav8_check_security_attribution(CPUState *env, uint32_t add
      *   Access:        Memory: SA_NONSECURE  SA_SECURE_NSC  SA_SECURE
      *   Secure fetch           FAULT         OK             OK
      *   Secure store/load      OK            OK             OK
-     *   Non-secure fetch       OK            OK             FAULT
+     *   Non-secure fetch       OK            OK (SG only)   FAULT
      *   Non-secure store/load  OK            FAULT          FAULT
      *
      * In secure access to SA_NONSECURE memory and non-secure access to SA_SECURE_NSC memory cases
@@ -2697,7 +3517,7 @@ static inline bool pmsav8_check_security_attribution(CPUState *env, uint32_t add
      * In these cases MPU permissions will be restricted using `allowed_permissions`.
      */
     *allowed_permissions = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
-    if(((attribution == SA_NONSECURE) && is_secure) || ((attribution == SA_SECURE) && !is_secure)) {
+    if(((*attribution == SA_NONSECURE) && is_secure) || ((*attribution == SA_SECURE) && !is_secure)) {
         if(access_type == ACCESS_INST_FETCH) {
             /* The fault ocurred, the fault type is determined by the direction into which domain we are crossing
              * while trying to execute code (fetch instruction for execution) */
@@ -2707,22 +3527,22 @@ static inline bool pmsav8_check_security_attribution(CPUState *env, uint32_t add
         }
     }
 
-    if(fault_status == 0 && attribution_is_secure(attribution) && !is_secure) {
+    if(fault_status == 0 && attribution_is_secure(*attribution) && !is_secure) {
         if(access_type != ACCESS_INST_FETCH) {
-            fault_status = SECURE_FAULT_AUVIOL;
+            fault_status |= SECURE_FAULT_SFARVALID | SECURE_FAULT_AUVIOL;
         } else {
             *allowed_permissions = PAGE_EXEC;
         }
     }
 
     if(fault_status != 0 && !suppress_faults) {
-        fault_status |= SECURE_FAULT_SFARVALID;
         tlib_printf(LOG_LEVEL_WARNING,
                     "[PC=0x%" PRIx32 "] SecureFault while accessing address in %s state: 0x%" PRIx32
                     ", access type: %s, fault status: 0x%" PRIx32,
                     env->regs[15], is_secure ? "secure" : "non-secure", address, ACCESS_TYPE_STRING(access_type), fault_status);
-
-        env->v7m.secure_fault_address = address;
+        if(access_type != ACCESS_INST_FETCH) {
+            env->v7m.secure_fault_address = address;
+        }
         env->v7m.secure_fault_status |= fault_status;
         env->exception_index = EXCP_SECURE;
     }
@@ -2737,6 +3557,15 @@ static inline bool pmsav8_check_security_attribution(CPUState *env, uint32_t add
 inline int get_phys_addr(CPUState *env, uint32_t address, bool is_secure, int access_type, bool is_user, uint32_t *phys_ptr,
                          int *prot, target_ulong *page_size, int no_page_fault)
 {
+#ifdef TARGET_PROTO_ARM_M
+    if(unlikely(access_type == ACCESS_INST_FETCH && !env->thumb && !no_page_fault)) {
+        /* Armv8-M ARM rule RSQLX: attempting to execute with EPSR.T clear
+         * generates an INVSTATE UsageFault before the memory access. */
+        env->exception_index = EXCP_INVSTATE;
+        return TRANSLATE_FAIL;
+    }
+#endif
+
     /* Fast Context Switch Extension.  */
     if(address < 0x02000000) {
         address += env->cp15.c13_fcse;
@@ -2758,10 +3587,12 @@ inline int get_phys_addr(CPUState *env, uint32_t address, bool is_secure, int ac
 
     int ret;
 #ifdef TARGET_PROTO_ARM_M
+    enum security_attribution idau_sau_attribution = SA_NONSECURE;
+
     /* TrustZone: Security attribution happens here */
     if(env->v7m.has_trustzone) {
         if(!pmsav8_check_security_attribution(env, address, is_secure, access_type, /* suppress_faults: */ no_page_fault,
-                                              &idau_sau_page_size, &idau_sau_allowed_permissions)) {
+                                              &idau_sau_page_size, &idau_sau_allowed_permissions, &idau_sau_attribution)) {
             //  No need to update `page_size` in this case, we only cache successful translations.
             return TRANSLATE_FAIL;
         }
@@ -2808,6 +3639,30 @@ inline int get_phys_addr(CPUState *env, uint32_t address, bool is_secure, int ac
     //  See the comment above `idau_sau_page_size` and `idau_sau_allowed_permissions` declarations.
     *page_size = MIN(idau_sau_page_size, *page_size);
     *prot = *prot & idau_sau_allowed_permissions;
+
+#ifdef TARGET_PROTO_ARM_M
+    /* TrustZone translation fetch succeeded and MPU check passed.
+     * We have to check if the Non-secure instruction fetch to Secure but Non-secure callable address space will call SG
+     * instruction. Because the fetch is executed twice: first for the first half of the instruction and then for the second, we
+     * have to check for each half of the instruction one at a time. We take IMPDEF allowing us to abort instruction fetch when
+     * first half of the instruction is invalid.
+     */
+    if(env->v7m.has_trustzone && ret == TRANSLATE_SUCCESS && !is_secure && access_type == ACCESS_INST_FETCH &&
+       idau_sau_attribution == SA_SECURE_NSC) {
+        if(!is_insn_sg_half(lduw_phys(address))) {
+            if(!no_page_fault) {
+                tlib_printf(LOG_LEVEL_WARNING,
+                            "[PC=0x%" PRIx32
+                            "] SecureFault (INVEP): Non-secure code attempted to enter Secure state at address 0x%" PRIx32
+                            " which does not contain an SG instruction",
+                            env->regs[15], address);
+                env->v7m.secure_fault_status |= SECURE_FAULT_INVEP;
+                env->exception_index = EXCP_SECURE;
+            }
+            return TRANSLATE_FAIL;
+        }
+    }
+#endif
 
     if(ret == TRANSLATE_SUCCESS || no_page_fault) {
         return ret;
@@ -2986,35 +3841,35 @@ uint32_t HELPER(v7m_mrs)(CPUState *env, uint32_t reg)
         case 7: /* IEPSR */
             return xpsr_read(env) & 0x0700edff;
         case 8: /* MSP */
-            return env->v7m.process_sp ? env->v7m.other_sp : env->regs[13];
+            return get_msp(env);
         case NON_SECURE_REG(8): /* MSP_NS */
             return env->v7m.other_ss_msp;
         case 9: /* PSP */
-            return env->v7m.process_sp ? env->regs[13] : env->v7m.other_sp;
+            return in_privileged_mode(env) ? get_psp(env) : 0;
         case NON_SECURE_REG(9): /* PSP_NS */
-            return env->v7m.other_ss_psp;
+            return in_privileged_mode(env) ? env->v7m.other_ss_psp : 0;
         case NON_SECURE_REG(10):
         case 10: /* MSPLIM - armv8-m specific */
-            return env->v7m.msplim[is_secure];
+            return in_privileged_mode(env) ? env->v7m.msplim[is_secure] : 0;
         case NON_SECURE_REG(11):
         case 11: /* PSPLIM - armv8-m specific */
-            return env->v7m.psplim[is_secure];
+            return in_privileged_mode(env) ? env->v7m.psplim[is_secure] : 0;
         case NON_SECURE_REG(16):
         case 16: /* PRIMASK */
-            return (env->v7m.primask[is_secure] & 1) != 0;
+            return in_privileged_mode(env) ? ((env->v7m.primask[is_secure] & 1) != 0) : 0;
         case NON_SECURE_REG(17):
         case 17: /* BASEPRI */
         case 18: /* BASEPRI_MAX */
-            return env->v7m.basepri[is_secure];
+            return in_privileged_mode(env) ? env->v7m.basepri[is_secure] : 0;
         case NON_SECURE_REG(19):
         case 19: /* FAULTMASK */
-            return env->v7m.faultmask[is_secure];
+            return in_privileged_mode(env) ? env->v7m.faultmask[is_secure] : 0;
         case NON_SECURE_REG(20):
         case 20: /* CONTROL */
-            return env->v7m.control[is_secure] | (env->v7m.control[M_REG_NS] & ARM_CONTROL_FPCA_MASK) |
-                   (is_secure ? (env->v7m.control[M_REG_NS] & ARM_CONTROL_SFPA_MASK) : 0);
+            return env->v7m.control[is_secure] | (env->v7m.control[M_REG_COMMON] & ARM_CONTROL_FPCA_MASK) |
+                   (is_secure ? (env->v7m.control[M_REG_COMMON] & ARM_CONTROL_SFPA_MASK) : 0);
         case NON_SECURE_REG(24): /* SP_NS */
-            return env->v7m.process_sp ? env->v7m.other_ss_psp : env->v7m.other_ss_msp;
+            return is_using_process_sp(env, in_handler_mode(env), false) ? env->v7m.other_ss_psp : env->v7m.other_ss_msp;
         default:
             /* ??? For debugging only.  */
             cpu_abort(env, "Unimplemented system register read (%d)\n", reg);
@@ -3081,10 +3936,8 @@ void HELPER(v7m_msr)(CPUState *env, uint32_t reg, uint32_t val)
             val &= 0xFFFFFFFC;
             if(!in_privileged_mode(env)) {
                 return;
-            } else if(env->v7m.process_sp) {
-                env->v7m.other_sp = val;
             } else {
-                env->regs[13] = val;
+                set_msp(env, val);
             }
             break;
         case NON_SECURE_REG(8): /* MSP_NS */
@@ -3094,11 +3947,7 @@ void HELPER(v7m_msr)(CPUState *env, uint32_t reg, uint32_t val)
         case 9: /* PSP */
             //  bits [1:0] of SP are WI or SBZP
             val &= 0xFFFFFFFC;
-            if(env->v7m.process_sp) {
-                env->regs[13] = val;
-            } else {
-                env->v7m.other_sp = val;
-            }
+            set_psp(env, val);
             break;
         case NON_SECURE_REG(9): /* PSP_NS */
             //  bits [1:0] of SP are WI or SBZP
@@ -3120,8 +3969,8 @@ void HELPER(v7m_msr)(CPUState *env, uint32_t reg, uint32_t val)
                 env->v7m.primask[is_secure] |= PRIMASK_EN;
             } else {
                 env->v7m.primask[is_secure] &= ~PRIMASK_EN;
-                tlib_nvic_find_pending_irq();
             }
+            tlib_nvic_find_pending_irq();
             break;
         case NON_SECURE_REG(17):
         case 17: /* BASEPRI */
@@ -3147,32 +3996,34 @@ void HELPER(v7m_msr)(CPUState *env, uint32_t reg, uint32_t val)
                 return;
             }
             env->v7m.faultmask[is_secure] = val & 1;
+            tlib_nvic_find_pending_irq();
             break;
         case NON_SECURE_REG(20):
         case 20: /* CONTROL */
+            if(is_secure) {
+                env->v7m.control[M_REG_COMMON] &= ~ARM_CONTROL_SFPA_MASK;
+                env->v7m.control[M_REG_COMMON] |= val & ARM_CONTROL_SFPA_MASK;
+            }
+
             if(!in_privileged_mode(env)) {
                 return;
             }
-            env->v7m.control[is_secure] = val & 3;
+
+            env->v7m.control[is_secure] &= ~3;
+            env->v7m.control[is_secure] |= val & 3;
+            if(is_secure || env->v7m.nsacr & ARM_NSACR_CP10_MASK) {
+                env->v7m.control[M_REG_COMMON] &= ~ARM_CONTROL_FPCA_MASK;
+                env->v7m.control[M_REG_COMMON] |= val & ARM_CONTROL_FPCA_MASK;
+            }
             //  only switch the stack if in thread mode (handler mode always uses MSP stack)
-            if(env->v7m.exception == 0) {
-                //  If security states don't match, we need to use other SPs
-                bool other_sps = is_secure != cpu->secure;
-                if(other_sps) {
-                    switch_v7m_security_state(env, is_secure);
-                }
-                switch_v7m_sp(env, (val & 2) != 0);
-                //  ... and restore them afterwards
-                if(other_sps) {
-                    //  negation is ok, since we for sure have switched Security State before
-                    switch_v7m_security_state(env, !is_secure);
-                }
+            if(is_secure == cpu->secure) {
+                switch_v7m_sp(env, is_using_process_sp_current(env));
             }
             break;
         case NON_SECURE_REG(24): /* SP_NS */
             //  bits [1:0] of SP are WI or SBZP
             val &= 0xFFFFFFFC;
-            if(env->v7m.process_sp) {
+            if(is_using_process_sp(env, in_handler_mode(env), false)) {
                 env->v7m.other_ss_psp = val;
             } else {
                 env->v7m.other_ss_msp = val;
@@ -3271,26 +4122,30 @@ uint32_t HELPER(logicq_cc)(uint64_t val)
 }
 
 /* Convert ARM rounding mode to softfloat */
-int arm_rmode_to_sf(int rmode)
+int arm_rmode_to_sf(enum arm_fpdecoderm rmode)
 {
+    int output_rmode;
     switch(rmode) {
         case FPROUNDING_TIEAWAY:
-            rmode = float_round_ties_away;
+            output_rmode = float_round_ties_away;
             break;
         case FPROUNDING_TIEEVEN:
-            rmode = float_round_nearest_even;
+            output_rmode = float_round_nearest_even;
             break;
         case FPROUNDING_POSINF:
-            rmode = float_round_up;
+            output_rmode = float_round_up;
             break;
         case FPROUNDING_NEGINF:
-            rmode = float_round_down;
+            output_rmode = float_round_down;
+            break;
+        case FPROUNDING_ZERO:
+            output_rmode = float_round_to_zero;
             break;
         default:
             tlib_abortf("ARM FP rounding: invalid rounding mode %d", rmode);
             __builtin_unreachable();
     }
-    return rmode;
+    return output_rmode;
 }
 
 /* Set the current fp rounding mode and return the old one.
@@ -3384,11 +4239,12 @@ uint32_t HELPER(vfp_get_fpscr)(CPUState *env)
     int i;
     uint32_t fpscr;
 
-    fpscr = (env->vfp.xregs[ARM_VFP_FPSCR] & 0xffc8ffff);
-    fpscr = FIELD_DP32(fpscr, VFP_FPSCR, VEC_STRIDE, env->vfp.vec_stride);
+    fpscr = env->vfp.xregs[ARM_VFP_FPSCR];
+
     fpscr = FIELD_DP32(fpscr, VFP_FPSCR, QC, env->vfp.qc);
 
 #ifndef TARGET_PROTO_ARM_M
+    fpscr = FIELD_DP32(fpscr, VFP_FPSCR, VEC_STRIDE, env->vfp.vec_stride);
     fpscr = FIELD_DP32(fpscr, VFP_FPSCR, VEC_LEN, env->vfp.vec_len);
 #else
     fpscr = FIELD_DP32(fpscr, VFP_FPSCR, LTPSIZE, env->v7m.ltpsize);
@@ -3432,6 +4288,16 @@ void HELPER(vfp_set_vpr_p0)(CPUState *env, uint32_t val)
 {
     env->v7m.vpr = val & __REGISTER_V7M_VPR_P0_MASK;
 }
+
+uint32_t HELPER(is_fpu_context_active)(CPUState *env)
+{
+    /* This does not check if we have access to FPU. Check for this needs to be done separately to calling this helper. */
+    bool active = !need_fp_lazy_state_preservation(env);
+    if(active) {
+        active = !need_fp_context(env);
+    }
+    return active;
+}
 #endif
 
 /* Convert vfp exception flags to target form.  */
@@ -3466,10 +4332,10 @@ void HELPER(vfp_set_fpscr)(CPUState *env, uint32_t val)
     uint32_t changed;
 
     changed = env->vfp.xregs[ARM_VFP_FPSCR];
-    env->vfp.xregs[ARM_VFP_FPSCR] = (val & 0xffc8ffff);
+    env->vfp.xregs[ARM_VFP_FPSCR] = val;
 
-    env->vfp.vec_stride = FIELD_EX32(val, VFP_FPSCR, VEC_STRIDE);
 #ifndef TARGET_PROTO_ARM_M
+    env->vfp.vec_stride = FIELD_EX32(val, VFP_FPSCR, VEC_STRIDE);
     env->vfp.vec_len = FIELD_EX32(val, VFP_FPSCR, VEC_LEN);
 #else
     env->v7m.ltpsize = FIELD_EX32(val, VFP_FPSCR, LTPSIZE);
@@ -4098,10 +4964,8 @@ uint32_t HELPER(v8m_tt)(CPUState *env, uint32_t addr, uint32_t op)
     addr_info.flags.target_secure = attribution_is_secure(attribution);
 
     /* NSR and NSRW bits are only valid if R/RW fields are valid. */
-    if(addr_info.flags.mpu_region_valid) {
-        addr_info.flags.nonsecure_read_ok = !addr_info.flags.target_secure && addr_info.flags.read_ok;
-        addr_info.flags.nonsecure_readwrite_ok = !addr_info.flags.target_secure && addr_info.flags.readwrite_ok;
-    }
+    addr_info.flags.nonsecure_read_ok = !addr_info.flags.target_secure && addr_info.flags.read_ok;
+    addr_info.flags.nonsecure_readwrite_ok = !addr_info.flags.target_secure && addr_info.flags.readwrite_ok;
 
     return addr_info.value;
 }
@@ -4111,12 +4975,23 @@ void HELPER(v8m_blxns)(CPUState *env, uint32_t addr, uint32_t link)
     /* UNDEF should be generated in Non-secure mode */
     tlib_assert(env->secure);
 
-    tlib_printf(LOG_LEVEL_NOISY, "B%sXNS jump at 0x%x to 0x%x", link ? "L" : "", env->regs[15], addr);
+    /* Because we synced the pc before executing this instruction we need to subtract instruction's length to get address of the
+     * instruction */
+    uint32_t insn_addr = env->regs[15] - 2;
+    tlib_printf(LOG_LEVEL_NOISY, "B%sXNS jump at 0x%x to 0x%x", link ? "L" : "", insn_addr, addr);
+
+    if(!link && addr >= ARM_M_FNC_RETURN_MIN) {
+        //  FNC_RETURN or EXC_RETURN is in the register, continue without clearing the lowest bit to process it later
+        env->v7m.can_do_exception_return = 1;
+        env->regs[15] = addr;
+        return;
+    }
 
     /* Only switch to Non-Secure if bit[0] of target addr is 0 */
     if((addr & 1) == 0) {
+        uint32_t sp_before = env->regs[13];  //  Used for announce_stack_pointer_change
+
         if(link) {
-            v7m_push(env, env->regs[15]);
             /* According to docs "some processor state information" is pushed here
              * the ARM pseudocode specifies exactly:
              * """
@@ -4126,28 +5001,39 @@ void HELPER(v8m_blxns)(CPUState *env, uint32_t addr, uint32_t link)
              * """
              * RGVB: The IPSR is stacked in the partial RETPSR, and CONTROL.SFPA is stacked in bit [20] of the partial RETPSR. */
             uint32_t partialRETPSR = env->v7m.exception;
-            partialRETPSR |= extract32(env->v7m.control[M_REG_NS], ARM_CONTROL_SFPA, 1) > 0 ? RETPSR_SFPA : 0;
-            v7m_push(env, partialRETPSR);
+            partialRETPSR |= extract32(env->v7m.control[M_REG_COMMON], ARM_CONTROL_SFPA, 1) > 0 ? RETPSR_SFPA : 0;
+            /* Push the return address last so it is at offset 0 of the
+             * function return stack frame, below RETPSR at offset 4. */
+            env->v7m.exception_phase = V7M_EXCEPTION_PHASE_STACKING;
+
+            if(v7m_store_helper(env, env->regs[13] - 4, partialRETPSR, ARM_M_AT_STACK, !in_privileged_mode(env), true) ||
+               v7m_store_helper(env, env->regs[13] - 8, env->regs[15] | 1, ARM_M_AT_STACK, !in_privileged_mode(env), true)) {
+                env->v7m.exception_phase = V7M_EXCEPTION_PHASE_NONE;
+                v7m_raise_synchronous_exception_and_exit(env, env->v7m.exception_phase_fault, GETPC());
+            }
+            env->v7m.exception_phase = V7M_EXCEPTION_PHASE_NONE;
+            env->regs[13] -= 8;
         }
 
-        env->v7m.control[M_REG_NS] &= ~ARM_CONTROL_SFPA_MASK;
+        env->v7m.control[M_REG_COMMON] &= ~ARM_CONTROL_SFPA_MASK;
         /* Now we switch stacks and jump to non-secure mode */
         switch_v7m_security_state(env, false);
+
+        if(unlikely(env->guest_profiler_enabled)) {
+            helper_announce_stack_pointer_change(insn_addr, sp_before, env->regs[13]);
+        }
+
         if(link) {
             env->regs[14] = FNC_RETURN;
             /* If in handler mode, we should set exception number to invalid but non-zero value
              * to prevent information leakage */
-            if(env->v7m.handler_mode) {
+            if(in_handler_mode(env)) {
                 env->v7m.exception = ARMV7M_EXCP_RESET;
             }
-        } else {
-            /* BXNS variant uses BranchReturn pseudoinstruction, which can have different behavior here.
-             * Otherwise will behave like a regular branch */
-            if(addr >= ARM_M_FNC_RETURN_MIN) {
-                /* TODO: BXNS can also be used with FNC_RETURN or EXCP_RETURN and works differently then */
-                cpu_abort(env, "FNC_RETURN or EXC_RETURN is yet unsupported in BXNS");
-            }
         }
+    } else if(link) {
+        /* Act like BLX */
+        env->regs[14] = env->regs[15] | 1;
     }
     /* As in BX/BLX we need to clear bit[0] of address */
     env->regs[15] = addr & ~1;
@@ -4155,32 +5041,69 @@ void HELPER(v8m_blxns)(CPUState *env, uint32_t addr, uint32_t link)
 
 void HELPER(v8m_sg)(CPUState *env)
 {
-    /* Using PC is fine, since we just synced it in "translate"
-     * but we need to subtract, since we point at the next instruction */
-    const uint32_t sg_pc = env->regs[15] - 2;
-    if(env->secure) {
-        tlib_printf(LOG_LEVEL_WARNING,
-                    "SG instruction at address: 0x%" PRIx32 " is executed in Secure state, and will be treated as NOP", sg_pc);
-        return;
-    }
-
+    /* Because we synced PC before executing this helper we need to substract size of this instruction (which is 4 bytes) to get
+     * its address */
+    uint32_t sg_pc = env->regs[15] - 4;
     bool idau_valid, sau_valid;
     int idau_region, sau_region;
     enum security_attribution attribution;
     pmsav8_get_security_attribution(env, sg_pc, env->secure, ACCESS_INST_FETCH, /* access_width */ 1, &idau_valid, &idau_region,
                                     &sau_valid, &sau_region, &attribution, /* applies_to_whole_page: */ NULL);
 
-    if(attribution != SA_SECURE_NSC) {
-        tlib_printf(LOG_LEVEL_WARNING,
-                    "SG instruction at address: 0x%" PRIx32 " is not in Non-secure Callable region, and will be treated as NOP",
-                    sg_pc);
+    if(attribution == SA_NONSECURE) {
+        tlib_printf(LOG_LEVEL_DEBUG,
+                    "SG instruction at address: 0x%" PRIx32 " is in Non-secure region, and will be treated as NOP", sg_pc);
         return;
+    }
+
+    env->condexec_bits = 0;
+
+    if(env->secure) {
+        tlib_printf(LOG_LEVEL_DEBUG,
+                    "SG instruction at address: 0x%" PRIx32 " is executed in Secure state, and will be treated as NOP", sg_pc);
+        return;
+    }
+
+    /* Execute stack check if we're in thread mode */
+    if(arm_feature(env, ARM_FEATURE_V8_1M) && !in_handler_mode(env)) {
+        uint32_t *sp_secure;
+        if(is_using_process_sp(env, false, true)) {
+            sp_secure = &env->v7m.other_ss_psp;
+        } else {
+            sp_secure = &env->v7m.other_ss_msp;
+        }
+
+        /* We're only checking if the read from this address is valid */
+        uint32_t phys_ptr = 0;
+        target_ulong page_size = 0;
+        int prot = 0;
+        if(get_phys_addr(env, *sp_secure, true, ACCESS_DATA_LOAD, !in_privileged_mode_with_security(env, true), &phys_ptr, &prot,
+                         &page_size, false) == TRANSLATE_FAIL) {
+            cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
+        }
+
+        if(env->v7m.ccr[M_REG_COMMON] & FIELD_MASK(V7M_CCR, TRD)) {
+            uint32_t sp_data = ldl_phys(phys_ptr);
+            if((sp_data >> 1) == (INTEGRITY_SIGN >> 1) || sp_secure == &env->v7m.other_ss_msp) {
+                env->v7m.secure_fault_status |= SECURE_FAULT_INVEP;
+                env->exception_index = EXCP_SECURE;
+                cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
+            }
+        }
     }
 
     /* Clear bit[0] of LR to indicate we will return to Non-Secure mode, if we were previously in Non-Secure state */
     env->regs[14] &= ~1;
+
+    uint32_t sp_before = env->regs[13];  //  Used for announce_stack_pointer_change
+
     switch_v7m_security_state(env, true);
-    env->v7m.control[M_REG_NS] &= ~ARM_CONTROL_SFPA_MASK;
+
+    if(unlikely(env->guest_profiler_enabled)) {
+        helper_announce_stack_pointer_change(sg_pc, sp_before, env->regs[13]);
+    }
+
+    env->v7m.control[M_REG_COMMON] &= ~ARM_CONTROL_SFPA_MASK;
     tlib_printf(LOG_LEVEL_NOISY, "Executed SG at 0x%" PRIx32, sg_pc);
 }
 
@@ -4189,8 +5112,27 @@ void HELPER(v8m_bx_update_pc)(CPUState *env, uint32_t pc)
     /* is not EXC_RETURN */
     if(pc < ARM_M_EXC_RETURN_MIN) {
         if((pc & 1) == 0) {
-            env->exception_index = EXCP_INVSTATE;
-            cpu_loop_exit(env);
+            bool raise_secure_exception = false;
+
+            if(env->v7m.has_trustzone && !env->secure) {
+                bool idau_valid, sau_valid;
+                int idau_region, sau_region;
+                enum security_attribution attribution;
+                pmsav8_get_security_attribution(env, pc, env->secure, ACCESS_INST_FETCH, /* access_width */ 1, &idau_valid,
+                                                &idau_region, &sau_valid, &sau_region, &attribution,
+                                                /* applies_to_whole_page: */ NULL);
+                if(attribution != SA_NONSECURE) {
+                    raise_secure_exception = true;
+                }
+            }
+
+            if(raise_secure_exception) {
+                env->v7m.secure_fault_status |= SECURE_FAULT_INVEP;
+                env->exception_index = EXCP_SECURE;
+            } else {
+                env->exception_index = EXCP_INVSTATE;
+            }
+            cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
         }
         pc &= ~1;
     }
@@ -4206,112 +5148,91 @@ void HELPER(v8m_bx_update_pc)(CPUState *env, uint32_t pc)
     env->regs[15] = pc;
 }
 
-static inline bool vlstm_store_helper(CPUState *env, uint32_t *address, uint64_t val)
+static inline void vlstm_store_helper(CPUState *env, uint32_t *address, uint32_t val, void *error_pc)
 {
-    uint32_t phys_ptr = 0;
-    target_ulong page_size = 0;
-    int prot = 0;
-
-    int ret = get_phys_addr(env, *address, !!(fpccr_read(env, true) & ARM_FPCCR_S_MASK), ACCESS_DATA_STORE,
-                            !in_privileged_mode(env), &phys_ptr, &prot, &page_size, false);
-    if(ret == TRANSLATE_SUCCESS) {
-        stq_phys(*address, val);
-        *address += sizeof(val);
-        return true;
-    } else {
-        return false;
+    if(v7m_store_helper(env, *address, val, ARM_M_AT_NORMAL, !in_privileged_mode(env), env->secure) > 0) {
+        v7m_raise_synchronous_exception_and_exit(env, env->v7m.exception_phase_fault, error_pc);
     }
+    *address += 4;
 }
 
-static inline bool vlldm_load_helper(CPUState *env, uint32_t *address, uint64_t *val)
+static inline void vlldm_load_helper(CPUState *env, uint32_t *address, uint32_t *val, bool pop_callee_frame, void *error_pc)
 {
-    uint32_t phys_ptr = 0;
-    target_ulong page_size = 0;
-    int prot = 0;
-
-    int ret = get_phys_addr(env, *address, !!(fpccr_read(env, true) & ARM_FPCCR_S_MASK), ACCESS_DATA_LOAD,
-                            !in_privileged_mode(env), &phys_ptr, &prot, &page_size, false);
-    if(ret == TRANSLATE_SUCCESS) {
-        *val = ldq_phys(*address);
-        *address += sizeof(*val);
-        return true;
-    } else {
-        return false;
+    if(v7m_load_helper(env, *address, val, ARM_M_AT_NORMAL, !in_privileged_mode(env), env->secure) > 0) {
+        invalidate_vfp_regs(env, true, pop_callee_frame);
+        v7m_raise_synchronous_exception_and_exit(env, env->v7m.exception_phase_fault, error_pc);
     }
+    *address += 4;
 }
 
-void HELPER(v8m_vlstm)(CPUState *env, uint32_t rn, uint32_t lowRegsOnly)
+void HELPER(v8m_vlstm)(CPUState *env, uint32_t address)
 {
     /* Instruction is UNDEF in Non-secure state - helper should not be called */
     tlib_assert(env->secure);
 
-    if((env->v7m.control[M_REG_NS] & ARM_CONTROL_SFPA_MASK) == 0) {
-        /* Secure FPU disabled; this bit is not banked, SS doesn't matter when reading */
+    if((env->v7m.control[M_REG_COMMON] & FIELD_MASK(V7M_CONTROL, SFPA)) == 0) {
+        /* Treat as NOP when SFPA is not set */
         return;
     }
-    /* This is a Thumb2 instruction, PC needs to be subtracted, since it points to next half of insn
-     * the PC was synced before calling this helper */
-    const uint32_t insn_pc = env->regs[15] - 2;
 
     /* The S bit determines who claimed FPU registers - Secure or Non-secure world */
-    if((env->v7m.fpccr[(env->v7m.fpccr[M_REG_S] & ARM_FPCCR_S_MASK) > 0 ? M_REG_S : M_REG_NS] & ARM_FPCCR_LSPACT) > 0) {
+    if((env->v7m.fpccr[(env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_S_MASK) > 0 ? M_REG_S : M_REG_NS] & ARM_FPCCR_LSPACT) > 0) {
         /* The HW raises exception here, as it's a possible attack scenario */
-        env->v7m.secure_fault_address = insn_pc;
-        env->v7m.secure_fault_status |= SECURE_FAULT_LSERR | SECURE_FAULT_SFARVALID;
+        env->v7m.secure_fault_status |= SECURE_FAULT_LSERR;
         env->exception_index = EXCP_SECURE;
-        cpu_loop_exit_restore(env, insn_pc, true);
+        cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
     }
 
-    uint32_t address = env->regs[rn];
-    if((env->v7m.fpccr[M_REG_S] & ARM_FPCCR_LSPEN_MASK) > 0) {
-        /* If Lazy preservation is already enabled, just update the FPCAR address
+    if((env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_LSPEN_MASK) > 0) {
+        /* If Lazy preservation is enabled, just update the FPCCR and FPCAR
          * Low three bits are RES0 */
-        env->v7m.fpcar[env->secure] = address & ~0x7;
+        fpccr_update(env, address, 0);
     } else {
+        if(!is_aligned(address, 8)) {
+            env->exception_index = EXCP_UNALIGNED;
+            cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
+        }
         /* We store, in this order, the following FPU registers, at the address passed in register "rn":
          *  S[0]-S[15]
          *  FPSCR
-         *  VPR (but we don't have it, so 32-bit UNKNOWN value)
+         *  VPR
          *  S[16]-S[31] */
-        bool any_failed = false;
-        for(int i = 0; i < 8; ++i) {
-            any_failed |= !vlstm_store_helper(env, &address, env->vfp.regs[i]);
-        }
-        any_failed |= !vlstm_store_helper(env, &address, vfp_get_fpscr(env));
-        /* No MVE, store bogus value (same as in lazy preservation) */
-        any_failed |= !vlstm_store_helper(env, &address, 0xBADCAFEE);
 
-        bool pushCalleeFrame = (env->v7m.fpccr[M_REG_S] & ARM_FPCCR_TS_MASK) > 0;
-        if(pushCalleeFrame) {
+        for(int i = 0; i < 8; ++i) {
+            vlstm_store_helper(env, &address, env->vfp.regs[i], GETPC());
+            vlstm_store_helper(env, &address, env->vfp.regs[i] >> 32, GETPC());
+        }
+
+        vlstm_store_helper(env, &address, vfp_get_fpscr(env), GETPC());
+
+        if(arm_feature(env, ARM_FEATURE_MVE)) {
+            vlstm_store_helper(env, &address, env->v7m.vpr, GETPC());
+        } else {
+            /* Write UNKNOWN if MVE is not implemented */
+            vlstm_store_helper(env, &address, 0xBADCAFEE, GETPC());
+        }
+
+        bool push_callee_frame = (env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_TS_MASK) > 0;
+
+        if(push_callee_frame) {
             for(int i = 8; i < 16; ++i) {
-                any_failed |= !vlstm_store_helper(env, &address, env->vfp.regs[i]);
+                vlstm_store_helper(env, &address, env->vfp.regs[i], GETPC());
+                vlstm_store_helper(env, &address, env->vfp.regs[i] >> 32, GETPC());
             }
         }
 
-        memset(env->vfp.regs, 0, 16 * sizeof(env->vfp.regs[0]));
-        if(pushCalleeFrame) {
-            memset(env->vfp.regs + 16, 0, 16 * sizeof(env->vfp.regs[0]));
-        }
-        vfp_set_fpscr(env, 0);
-
-        if(any_failed) {
-            env->v7m.secure_fault_address = insn_pc;
-            env->v7m.secure_fault_status |= SECURE_FAULT_AUVIOL | SECURE_FAULT_SFARVALID;
-            env->exception_index = EXCP_SECURE;
-            cpu_loop_exit_restore(env, insn_pc, true);
-        }
+        invalidate_vfp_regs(env, push_callee_frame, push_callee_frame);
     }
-    env->v7m.control[M_REG_NS] &= ~ARM_CONTROL_FPCA_MASK;
+    env->v7m.control[M_REG_COMMON] &= ~ARM_CONTROL_FPCA_MASK;
 }
 
-void HELPER(v8m_vlldm)(CPUState *env, uint32_t rn, uint32_t lowRegsOnly)
+void HELPER(v8m_vlldm)(CPUState *env, uint32_t address)
 {
     /* Instruction is UNDEF in Non-secure state - helper should not be called */
     tlib_assert(env->secure);
-    tlib_assert(sizeof(env->vfp.regs[0]) <= sizeof(uint64_t));
 
-    if((env->v7m.control[M_REG_NS] & ARM_CONTROL_SFPA_MASK) == 0) {
-        /* Secure FPU disabled; this bit is not banked, SS doesn't matter when reading */
+    if((env->v7m.control[M_REG_COMMON] & FIELD_MASK(V7M_CONTROL, SFPA)) == 0) {
+        /* Treat as NOP when SFPA is not set */
         return;
     }
 
@@ -4320,36 +5241,35 @@ void HELPER(v8m_vlldm)(CPUState *env, uint32_t rn, uint32_t lowRegsOnly)
         /* The state is still active, doesn't need to be restored. So do nothing at all */
         env->v7m.fpccr[M_REG_S] &= ~ARM_FPCCR_LSPACT_MASK;
     } else {
-        uint32_t address = env->regs[rn];
-
-        uint64_t scratch = 0;
-        bool any_failed = false;
-        for(int i = 0; i < 8; ++i) {
-            any_failed |= !vlldm_load_helper(env, &address, &scratch);
-            env->vfp.regs[i] = scratch;
+        if(!is_aligned(address, 8)) {
+            env->exception_index = EXCP_UNALIGNED;
+            cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
         }
-        any_failed |= !vlldm_load_helper(env, &address, &scratch);
-        vfp_set_fpscr(env, scratch);
-        /* No MVE, these we can ignore */
-        any_failed |= !vlldm_load_helper(env, &address, &scratch);
 
-        if((env->v7m.fpccr[M_REG_S] & ARM_FPCCR_TS_MASK) > 0) {
+        bool pop_callee_frame = (env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_TS_MASK) > 0;
+        uint32_t scratch = 0;
+        for(int i = 0; i < 8; ++i) {
+            vlldm_load_helper(env, &address, &scratch, pop_callee_frame, GETPC());
+            env->vfp.regs[i] = scratch;
+            vlldm_load_helper(env, &address, &scratch, pop_callee_frame, GETPC());
+            env->vfp.regs[i] |= (uint64_t)scratch << 32;
+        }
+
+        vlldm_load_helper(env, &address, &scratch, pop_callee_frame, GETPC());
+        vfp_set_fpscr(env, scratch);
+        vlldm_load_helper(env, &address, &scratch, pop_callee_frame, GETPC());
+        env->v7m.vpr = scratch;
+
+        if(pop_callee_frame) {
             for(int i = 8; i < 16; ++i) {
-                any_failed |= !vlldm_load_helper(env, &address, &scratch);
+                vlldm_load_helper(env, &address, &scratch, pop_callee_frame, GETPC());
                 env->vfp.regs[i] = scratch;
+                vlldm_load_helper(env, &address, &scratch, pop_callee_frame, GETPC());
+                env->vfp.regs[i] |= (uint64_t)scratch << 32;
             }
         }
-
-        if(any_failed) {
-            /* This is Thumb2 instruction, PC needs to be subtracted, since it'll point to next half of insn */
-            const uint32_t insn_pc = env->regs[15] - 2;
-            env->v7m.secure_fault_address = insn_pc;
-            env->v7m.secure_fault_status |= SECURE_FAULT_AUVIOL | SECURE_FAULT_SFARVALID;
-            env->exception_index = EXCP_SECURE;
-            cpu_loop_exit_restore(env, insn_pc, true);
-        }
     }
-    env->v7m.control[M_REG_NS] |= ARM_CONTROL_FPCA_MASK;
+    env->v7m.control[M_REG_COMMON] |= ARM_CONTROL_FPCA_MASK;
 }
 
 #endif
@@ -4361,7 +5281,7 @@ void tlib_arch_dispose()
 
 void HELPER(set_system_event)(void)
 {
-    tlib_set_system_event(1);
+    tlib_set_system_event();
 }
 
 void cpu_before_cycles_per_instruction_change(CPUState *env)
@@ -4373,4 +5293,60 @@ void cpu_after_cycles_per_instruction_change(CPUState *env)
 {
     pmu_take_all_snapshots();
     pmu_recalculate_cycles_instruction_limit();
+}
+
+void tlib_raise_bus_fault(uint32_t address, int access_type)
+{
+#ifdef TARGET_PROTO_ARM_M
+    if(cpu->v7m.exception_phase_fault == 0) {
+        cpu->v7m.exception_phase_fault = ARMV7M_EXCP_BUS;
+    }
+
+    if(cpu->v7m.exception_phase != V7M_EXCEPTION_PHASE_NONE) {
+        /* Armv8-M ARM rules RGJJG, RCTKP, and RTCJR distinguish BusFaults
+         * generated by exception sequencing from normal instruction data
+         * accesses. The surrounding sequence consumes this recorded derived
+         * exception after completing the architecturally required state
+         * updates. */
+
+        if(cpu->v7m.exception_phase == V7M_EXCEPTION_PHASE_STACKING) {
+            cpu->v7m.bus_fault_status |= BUS_FAULT_STKERR;
+        } else if(cpu->v7m.exception_phase == V7M_EXCEPTION_PHASE_UNSTACKING) {
+            cpu->v7m.bus_fault_status |= BUS_FAULT_UNSTKERR;
+        } else if(cpu->v7m.exception_phase == V7M_EXCEPTION_PHASE_LAZY_FP) {
+            /* PreserveFPState() uses AccType_LAZYFP. A failed bus access
+             * therefore records BFSR.LSPERR, without PRECISERR or BFARVALID
+             * (See also MemA_with_priv_security). */
+            cpu->v7m.bus_fault_status |= BUS_FAULT_LSPERR;
+        }
+        return;
+    }
+
+    /* Armv8-M ARM, E2.1.294 MemA_with_priv_security, and rules RDDJJ and
+     * RFLDT: a synchronous BusFault on a normal data access records BFAR,
+     * BFSR.BFARVALID, and BFSR.PRECISERR before exception handling. */
+    cpu->v7m.bus_fault_address = address;
+    cpu->v7m.bus_fault_status |= BUS_FAULT_BFARVALID | BUS_FAULT_PRECISERR;
+
+    /* CCR.BFHFNMIGN suppresses the exception if it can be ignored, but not the BFAR/BFSR updates. */
+    bool requested_priority_is_negative = is_requested_exception_priority_negative(cpu, cpu->secure);
+    if(requested_priority_is_negative && (cpu->v7m.ccr[M_REG_COMMON] & FIELD_MASK(V7M_CCR, BFHFNMIGN))) {
+        cpu->v7m.exception_phase_fault = 0;
+        return;
+    }
+    cpu->tb_interrupt_exception_from_callback = EXCP_BUS_FAULT;
+    cpu->tb_interrupt_request_from_callback = TB_INTERRUPT_SYNCHRONOUS_EXCEPTION;
+
+#else
+    tlib_abortf("This platform does not have fault bus fault logic");
+#endif
+}
+
+uint64_t tlib_get_bus_fault_address()
+{
+#ifdef TARGET_PROTO_ARM_M
+    return cpu->v7m.bus_fault_address;
+#endif
+    tlib_abortf("This platform does not have fault address calculation logic");
+    return -1u;
 }

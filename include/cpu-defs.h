@@ -95,6 +95,7 @@ typedef uint64_t target_ulong __attribute__((aligned(TARGET_LONG_ALIGNMENT)));
 #define EXCP_WATCHPOINT     0x10004
 #define EXCP_RETURN_REQUEST 0x10005
 #define MMU_EXTERNAL_FAULT  0x10006 /* cpu should exit to process the external mmu handler */
+#define EXCP_LOCKUP         0x10007 /* ARM M-profile Lockup state entered */
 
 #define TB_JMP_CACHE_BITS 12
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
@@ -102,7 +103,7 @@ typedef uint64_t target_ulong __attribute__((aligned(TARGET_LONG_ALIGNMENT)));
 #define DEFAULT_EXTERNAL_MMU_RANGE_COUNT 16
 
 /* ARM-M specific magic PC values, which can be used for exception/secure return */
-#define ARM_M_EXC_RETURN_MIN 0xffffff00
+#define ARM_M_EXC_RETURN_MIN 0xffffff80  //  Value is valid for Armv8-M and below, it can decrease with newer versions
 #define ARM_M_FNC_RETURN_MIN 0xfeffff00
 
 /* Only the bottom TB_JMP_PAGE_BITS of the jump cache hash bits vary for
@@ -129,9 +130,14 @@ typedef struct CPUTLBEntry {
        bit 3                      : indicates that the entry is invalid
        bit 2..0                   : zero
      */
-    target_ulong addr_read;
-    target_ulong addr_write;
-    target_ulong addr_code;
+    union {
+        struct {
+            target_ulong addr_read;
+            target_ulong addr_write;
+            target_ulong addr_code;
+        };
+        target_ulong addrs[3];
+    };
     /* Addend to virtual address to get host address.  IO accesses
        use the corresponding iotlb value.  */
     uintptr_t addend;
@@ -155,12 +161,14 @@ typedef struct CPUBreakpoint {
     QTAILQ_ENTRY(CPUBreakpoint) entry;
 } CPUBreakpoint;
 
-typedef struct CachedRegiserDescriptor {
+typedef struct CachedAccessDescriptor {
+    uint64_t access_count;
     uint64_t address;
-    uint64_t lower_access_count;
-    uint64_t upper_access_count;
-    QTAILQ_ENTRY(CachedRegiserDescriptor) entry;
-} CachedRegiserDescriptor;
+    uint64_t not_cached_count;
+    uint64_t cached_count;
+    uint64_t previous_value;
+    QTAILQ_ENTRY(CachedAccessDescriptor) entry;
+} CachedAccessDescriptor;
 
 #define MAX_OPCODE_COUNTERS 2048
 typedef struct opcode_counter_descriptor {
@@ -196,6 +204,14 @@ enum block_interrupt_cause {
     TB_INTERRUPT_NONE = 0,
     TB_INTERRUPT_INCLUDE_LAST_INSTRUCTION = 1,
     TB_INTERRUPT_EXCLUDE_LAST_INSTRUCTION = 2,
+    TB_INTERRUPT_SYNCHRONOUS_EXCEPTION = 3,
+};
+
+//  Must be in sync with TranslationCPU:BusFaultAccessMode
+enum bus_fault_access_mode {
+    BUS_FAULT_NONE = 0,
+    BUS_FAULT_STORE = 1,
+    BUS_FAULT_LOAD = 2,
 };
 
 #define MAX_IO_ACCESS_REGIONS_COUNT 1024
@@ -227,6 +243,8 @@ enum block_interrupt_cause {
     volatile sig_atomic_t exit_request;                                        \
     int tb_restart_request;                                                    \
     int tb_interrupt_request_from_callback;                                    \
+    int tb_interrupt_exception_from_callback;                                  \
+    uint64_t tb_sysbus_access_fault_addr;                                      \
                                                                                \
     uint32_t io_access_regions_count;                                          \
     uint64_t io_access_regions[MAX_IO_ACCESS_REGIONS_COUNT];                   \
@@ -297,7 +315,8 @@ enum block_interrupt_cause {
     CPU_COMMON_TLB                                                             \
     ExtMmuRange *external_mmu_windows;                                         \
     QTAILQ_HEAD(breakpoints_head, CPUBreakpoint) breakpoints;                  \
-    QTAILQ_HEAD(cached_address_head, CachedRegiserDescriptor) cached_address;  \
+    QTAILQ_HEAD(read_cache_head, CachedAccessDescriptor) read_cache;           \
+    QTAILQ_HEAD(write_cache_head, CachedAccessDescriptor) write_cache;         \
     struct TranslationBlock *tb_jmp_cache[TB_JMP_CACHE_SIZE];                  \
     /* buffer for temporaries in the code generator */                         \
     long temp_buf[CPU_TEMP_BUF_NLONGS];                                        \
@@ -305,10 +324,11 @@ enum block_interrupt_cause {
     int32_t return_on_exception;                                               \
     bool guest_profiler_enabled;                                               \
                                                                                \
-    uint64_t io_access_count;                                                  \
-    uint64_t previous_io_access_read_value;                                    \
+    struct CachedAccessDescriptor *last_crd;                                   \
+    struct CachedAccessDescriptor *last_cwd;                                   \
     uint64_t previous_io_access_read_address;                                  \
-    struct CachedRegiserDescriptor *last_crd;                                  \
+    uint64_t previous_io_access_read_value;                                    \
+    bool flush_cache_descriptors;                                              \
                                                                                \
     int8_t are_pre_opcode_execution_hooks_enabled;                             \
     int32_t pre_opcode_execution_hooks_count;                                  \

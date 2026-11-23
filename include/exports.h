@@ -15,12 +15,13 @@ char *tlib_get_commit();
 
 int32_t tlib_init(char *cpu_name);
 int32_t tlib_atomic_memory_state_init(uintptr_t atomic_memory_state_ptr, int32_t atomic_id);
-int32_t tlib_store_table_init(uintptr_t store_table_ptr, uint8_t store_table_bits, int32_t after_deserialization);
+int32_t tlib_store_table_init(uintptr_t store_table_ptr, uint8_t store_table_bits);
 void tlib_dispose(void);
 uint64_t tlib_get_executed_instructions(void);
 void tlib_reset(void);
 int32_t tlib_execute(uint32_t max_insns);
 void tlib_request_translation_block_interrupt(int);
+void tlib_raise_sysbus_access_fault(int, uint64_t);
 void tlib_try_interrupt_translation_block(void);
 void tlib_set_return_request(void);
 void tlib_set_paused(void);
@@ -74,7 +75,7 @@ void tlib_set_register_value(int reg_number, uint64_t val);
 
 void tlib_set_event_flag(int value);
 
-uint32_t tlib_get_current_tb_disas_flags(void);
+uint32_t tlib_get_disas_flags(void);
 
 uint32_t tlib_get_mmu_windows_count(void);
 
@@ -118,10 +119,16 @@ uint64_t tlib_get_register_value_64(int reg_number);
 void tlib_set_register_value_64(int reg_number, uint64_t value);
 #endif
 
+void tlib_raise_bus_fault(uint32_t address, int access_type);
+
+uint64_t tlib_get_bus_fault_address(void);
+
 void tlib_before_save(void *env);
 
 void tlib_after_load(void *env);
 
-void tlib_enable_read_cache(uint64_t access_address, uint64_t lower_access_count, uint64_t upper_access_count);
+void tlib_enable_read_cache(uint64_t access_address, uint64_t not_cached_count, uint64_t cached_count);
+
+void tlib_enable_write_cache(uint64_t access_address, uint64_t not_cached_count, uint64_t cached_count);
 
 uint64_t tlib_get_cpu_state_for_memory_transaction(CPUState *env, uint64_t addr, int access_type);

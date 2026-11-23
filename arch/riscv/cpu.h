@@ -3,11 +3,13 @@
 #include "bit_helper.h"
 #include "cpu-defs.h"
 #include "softfloat.h"
-#include "softfloat-2.h"
+#include "specialize.h"
 #include "host-utils.h"
+#include <stdint.h>
 
 #define SUPPORTS_GUEST_PROFILING
 #define SUPPORTS_HST_ATOMICS
+#define SUPPORTS_BUS_ACCESS_FAULTS
 
 #define TARGET_PAGE_BITS 12 /* 4 KiB Pages */
 #if TARGET_LONG_BITS == 64
@@ -28,10 +30,6 @@
 #define NB_MMU_MODES 4
 
 #define MAX_RISCV_PMPS (64)
-
-#if MAX_RISCV_PMPS != 16 && MAX_RISCV_PMPS != 64
-#error "Invalid maximum PMP region count. Supported values are 16 and 64"
-#endif
 
 //  In MISA register the extensions are encoded on bits [25:0] (see:
 //  https://five-embeddev.com/riscv-isa-manual/latest/machine.html), but because these additional features are not there
@@ -141,7 +139,7 @@ struct CPUState {
     target_ulong vstart;
     target_ulong vxsat;
     target_ulong vxrm;
-    target_ulong vcsr;
+    target_ulong vcsr; /* This field is a cached view of VXRM and VXSAT. Remember to update them in sync. */
     target_ulong vl;
     target_ulong vtype;
     target_ulong vlenb;
@@ -175,8 +173,6 @@ struct CPUState {
     pmp_table_t pmp_state;
     target_ulong pmp_addr_mask;
     bool use_external_pmp;
-
-    float_status fp_status;
 
     uint64_t mcycle_snapshot_offset;
     uint64_t mcycle_snapshot;
@@ -228,6 +224,8 @@ struct CPUState {
     /* since priv-1.11.0 pmp grain size must be the same across all pmp regions */
     int32_t pmp_napot_grain;
 
+    uint32_t pmp_entry_count;
+
     /* Supported modes:
      * 0 (INTERRUPT_MODE_AUTO) - check mtvec's LSB to detect mode: 0->direct, 1->vectored, 3->clic
      * 1 (INTERRUPT_MODE_DIRECT) - all exceptions set pc to mtvec's BASE
@@ -241,6 +239,8 @@ struct CPUState {
     uint32_t clic_interrupt_priv;
 
     bool is_pre_stack_access_hook_enabled;
+
+    bool pic_fast_interrupt_redirect_enabled;
 
     CPU_COMMON
 
@@ -343,9 +343,11 @@ enum riscv_additional_feature {
     RISCV_FEATURE_ZVE64D = 13,
     RISCV_FEATURE_ZACAS = 14,
     RISCV_FEATURE_SSCOFPMF = 15,
-    RISCV_FEATURE_ZCB = 16,
-    RISCV_FEATURE_ZCMP = 17,
-    RISCV_FEATURE_ZCMT = 18,
+    RISCV_FEATURE_ZBKB = 16,
+    RISCV_FEATURE_ZCB = 17,
+    RISCV_FEATURE_ZCMP = 18,
+    RISCV_FEATURE_ZCMT = 19,
+    RISCV_FEATURE_ZICOND = 20,
     RISCV_FEATURE_ONE_HIGHER_THAN_HIGHEST_ADDITIONAL
 };
 
@@ -532,15 +534,15 @@ static inline uint64_t get_float_mask(enum riscv_floating_point_precision float_
     }
 }
 
-static inline float64 get_float_default_nan(enum riscv_floating_point_precision float_precision)
+static inline uint64_t get_float_default_nan(enum riscv_floating_point_precision float_precision)
 {
     switch(float_precision) {
         case RISCV_DOUBLE_PRECISION:
-            return float64_default_nan;
+            return defaultNaNF64UI;
         case RISCV_SINGLE_PRECISION:
-            return float32_default_nan;
+            return defaultNaNF32UI;
         case RISCV_HALF_PRECISION:
-            return float16_default_nan;
+            return defaultNaNF16UI;
         default:
             //  Should never happen.
             tlib_abortf("Unsupported floating point precision: %d. Can't provide a default NaN for it.", float_precision);
@@ -564,17 +566,17 @@ static inline int64_t get_float_sign_mask(enum riscv_floating_point_precision fl
     }
 }
 
-static inline float64 unbox_float(enum riscv_floating_point_precision float_precision, CPUState *env, float64 value)
+static inline uint64_t unbox_float(enum riscv_floating_point_precision float_precision, CPUState *env, uint64_t value)
 {
     if(!is_unboxing_needed(float_precision, env)) {
         return value;
     }
 
-    bool is_box_valid = ((uint64_t)value | get_float_mask(float_precision)) == UINT64_MAX;
+    bool is_box_valid = (value | get_float_mask(float_precision)) == UINT64_MAX;
     return is_box_valid ? value : get_float_default_nan(float_precision);
 }
 
-static inline float64 box_float(enum riscv_floating_point_precision float_precision, float64 value)
+static inline uint64_t box_float(enum riscv_floating_point_precision float_precision, uint64_t value)
 {
     return value | ~get_float_mask(float_precision);
 }

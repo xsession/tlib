@@ -51,12 +51,13 @@
 #define EXCP_BKPT           7
 #define EXCP_KERNEL_TRAP    9 /* Jumped to kernel code page.  */
 #define EXCP_STREX          10
+#define EXCP_SEMIHOST       11
+#define EXCP_UNALIGNED      16 /* UNALIGNED usage fault */
 #define EXCP_NOCP           17 /* NOCP usage fault */
 #define EXCP_INVSTATE       18 /* INVSTATE usage fault */
 #define EXCP_SECURE         19 /* TrustZone Secure fault */
-
-/* These ones are M-profile only */
-#define ARM_VFP_P0 13
+#define EXCP_DIV_0          20 /* Integer divide by zero fault */
+#define EXCP_BUS_FAULT      21 /* Synchronous BusFault: precise data access or instruction fetch */
 
 #define ARMV7M_EXCP_RESET    1
 #define ARMV7M_EXCP_NMI      2
@@ -70,6 +71,18 @@
 #define ARMV7M_EXCP_PENDSV   14
 #define ARMV7M_EXCP_SYSTICK  15
 #define ARMV7M_EXCP_HARDIRQ0 16 /* Hardware IRQ0. Any exceptions above this one are also hard IRQs */
+#define ARMV7M_LOCKUP_PC     0xeffffffe
+
+typedef enum {
+    V7M_EXCEPTION_PHASE_NONE,
+    V7M_EXCEPTION_PHASE_STACKING,
+    V7M_EXCEPTION_PHASE_VECTOR_READ,
+    V7M_EXCEPTION_PHASE_UNSTACKING,
+    V7M_EXCEPTION_PHASE_LAZY_FP,
+} V7MExceptionPhase;
+
+/* Default value for LTPSIZE field in FPSCR. It indicates that tail predication is switched off */
+#define LTPSIZE_PREDICATION_DISABLED 4
 
 /* For banked exceptions, we store information what Security mode they target
  * in a specific bit of exception number (higher than max supported exceptions).
@@ -80,11 +93,21 @@
 #define BANKED_SECURE_EXCP(x)  (x | BANKED_SECURE_EXCP_BIT)
 
 /* MemManage Fault : bits 0:7 of CFSR */
-#define MEM_FAULT_MMARVALID 1 << 7
-#define MEM_FAULT_MSTKERR   1 << 4
-#define MEM_FAULT_MUNSTKERR 1 << 3
-#define MEM_FAULT_DACCVIOL  1 << 1
-#define MEM_FAULT_IACCVIOL  1 << 0
+#define MEM_FAULT_MMFARVALID 1 << 7
+#define MEM_FAULT_MLSPERR    1 << 5
+#define MEM_FAULT_MSTKERR    1 << 4
+#define MEM_FAULT_MUNSTKERR  1 << 3
+#define MEM_FAULT_DACCVIOL   1 << 1
+#define MEM_FAULT_IACCVIOL   1 << 0
+/* BusFault : bits 8:15 of CFSR */
+#define BUS_FAULT_OFFSET      8
+#define BUS_FAULT_BFARVALID   ((1 << 7) << BUS_FAULT_OFFSET)
+#define BUS_FAULT_LSPERR      ((1 << 5) << BUS_FAULT_OFFSET)
+#define BUS_FAULT_STKERR      ((1 << 4) << BUS_FAULT_OFFSET)
+#define BUS_FAULT_UNSTKERR    ((1 << 3) << BUS_FAULT_OFFSET)
+#define BUS_FAULT_PRECISERR   ((1 << 1) << BUS_FAULT_OFFSET)
+#define BUS_FAULT_IBUSERR     ((1 << 0) << BUS_FAULT_OFFSET)
+#define BUS_FAULT_STATUS_MASK (0xff << BUS_FAULT_OFFSET)
 /* Usage Fault : bits 16-31 of CFSR */
 #define USAGE_FAULT_OFFSET     16
 #define USAGE_FAULT_DIVBYZERO  (1 << 9) << USAGE_FAULT_OFFSET
@@ -103,8 +126,6 @@
 #define SECURE_FAULT_INVER     (1 << 2)
 #define SECURE_FAULT_INVIS     (1 << 1)
 #define SECURE_FAULT_INVEP     (1 << 0)
-
-#define in_privileged_mode(ENV) (((ENV)->v7m.control[env->secure] & 0x1) == 0 || (ENV)->v7m.handler_mode)
 
 //  256 is a hard limit based on width of their respective region number fields in TT instructions.
 #define MAX_MPU_REGIONS  256
@@ -132,6 +153,9 @@
 #define FNC_RETURN 0xFEFFFFFF
 //  Bit[0] - "SFTC" - is used to check if FPU was enabled when taking exception (corresponds to: ARM_EXC_RETURN_NFPCA)
 #define INTEGRITY_SIGN 0xFEFA125A
+
+#define DISAS_FLAGS_THUMB   1
+#define DISAS_FLAGS_AARCH32 0
 
 typedef struct DisasContext {
     DisasContextBase base;
@@ -225,7 +249,7 @@ typedef struct CPUState {
     bool secure;            /* Is CPU executing in Secure mode (TrustZone) */
 
     bool wfe;
-    bool sev_pending;
+    bool event_register;
 
     struct {
         uint32_t c1_dbgdrar; /* Debug ROM Address Register */
@@ -328,26 +352,37 @@ typedef struct CPUState {
          * Usually there are two (for handler and process),
          * but with TrustZone there are four (additional two for each mode)
          * They should be exchanged via `switch_v7m_sp`/`switch_v7m_security`.
-         * regs[13] contains the current "active" pointer
+         * regs[13] contains the current "active" pointer.
+         * Use is_using_process_sp_current(env) to tell which stack pointer
+         * should be used for the current state.
+         * process_sp tells which stack pointer is currently in sp field.
+         * It should always be equal to is_using_process_sp_current(env)
+         * after finished state modification.
          */
         uint32_t other_sp;     /* Other Stack Pointer */
         uint32_t other_ss_msp; /* Other Security State Main Stack */
         uint32_t other_ss_psp; /* Other Security State Process Stack */
-        uint32_t process_sp;   /* Is the currently selected SP Process or Main SP */
+        bool process_sp;       /* Is the currently selected SP Process or Main SP */
         uint32_t vecbase[M_REG_NUM_BANKS];
         uint32_t basepri[M_REG_NUM_BANKS];
         /* SFPA and FPCA bits are not banked - required for FPU support in TrustZone.
-         * When accessing them, make sure to always use `M_REG_NS` (Non-secure)
+         * When accessing them, make sure to always use `M_REG_COMMON` or `M_REG_S`
          * bank for this register. The rest of the bits are banked. */
         uint32_t control[M_REG_NUM_BANKS];
         uint32_t fault_status[M_REG_NUM_BANKS];
+        /* BFSR and BFAR are not banked between Security states. See
+         * rules IHGFM and ILRNV for their BFHFNMINS-dependent visibility. */
+        uint32_t bus_fault_status;     /* BFSR */
+        uint32_t bus_fault_address;    /* BFAR */
         uint32_t secure_fault_status;  /* SFSR */
         uint32_t secure_fault_address; /* SFAR. It can be shared with MMFAR, but it's more hassle, so let's keep it separate */
         uint32_t memory_fault_address[M_REG_NUM_BANKS];
         uint32_t exception;
         uint32_t primask[M_REG_NUM_BANKS];
         uint32_t faultmask[M_REG_NUM_BANKS];
+        uint32_t ccr[M_REG_NUM_BANKS];
         uint32_t cpacr[M_REG_NUM_BANKS];
+        uint32_t nsacr; /* RAZ/WI from Non-secure state */
         /* Generally, helpers: `fpccr_write/read` should be used to interact with it
          * but right now the Secure variant can as well be operated on directly
          * since it's a superset of Non-secure bits (including Non-banked ones
@@ -358,10 +393,21 @@ typedef struct CPUState {
         /* msplim/psplim are armv8-m specific */
         uint32_t msplim[M_REG_NUM_BANKS];
         uint32_t psplim[M_REG_NUM_BANKS];
-        uint32_t handler_mode;
         uint32_t has_trustzone;
         uint32_t ltpsize;
         uint32_t vpr;
+        V7MExceptionPhase exception_phase;
+        int32_t exception_phase_fault;
+        /* A fault generated while returning from an exception reuses the
+         * existing stack frame. The next exception entry consumes this saved
+         * EXC_RETURN as a tail-chain instead of pushing another frame. */
+        bool exception_return_tailchain;
+        uint32_t exception_return_type;
+        bool locked_up;
+        //  Exception return can only happen from a special set of instructions,
+        //  described in RKPSS and RHPFG. This field specifies whether we just
+        //  executed such instruction
+        uint32_t can_do_exception_return;
     } v7m;
 
     /* PMSAv8 MPUs */
@@ -460,6 +506,7 @@ typedef struct CPUState {
     } iwmmxt;
 
     uint32_t number_of_mpu_regions;
+    bool mpu_unaligned_base_warned;
 
     CPU_COMMON
 
@@ -505,6 +552,7 @@ uint32_t cpsr_read(CPUState *env);
 void cpsr_write(CPUState *env, uint32_t val, uint32_t mask);
 
 #ifdef TARGET_PROTO_ARM_M
+#define SUPPORTS_BUS_ACCESS_FAULTS
 /* Return the current xPSR value.  */
 static inline uint32_t xpsr_read(CPUState *env)
 {
@@ -544,6 +592,20 @@ static inline void xpsr_write(CPUState *env, uint32_t val, uint32_t mask)
 
 void vfp_trigger_exception();
 
+bool need_fp_lazy_state_preservation(CPUState *env);
+bool need_fp_context(CPUState *env);
+
+enum arm_m_memory_access_type {
+    ARM_M_AT_NORMAL,
+    ARM_M_AT_MVE,
+    ARM_M_AT_ORDERED,
+    ARM_M_AT_STACK,
+    ARM_M_AT_LAZYFP,
+    ARM_M_AT_IFETCH,
+    ARM_M_AT_DBG,
+    ARM_M_AT_VECTABLE,
+};
+
 //  More secure options intentionally have greater numbers so take care when modifying this enum.
 //  Make sure any security attribution comparisons, e.g. in the functions below, are still correct.
 enum security_attribution {
@@ -582,6 +644,7 @@ enum arm_fpdecoderm {
     FPROUNDING_TIEEVEN,
     FPROUNDING_POSINF,
     FPROUNDING_NEGINF,
+    FPROUNDING_ZERO,
 };
 
 enum arm_cpu_mode {
@@ -606,10 +669,86 @@ enum arm_fp_precision {
     DOUBLE_PRECISION = 3,
 };
 
+#ifdef TARGET_PROTO_ARM_M
+static inline bool is_aligned(uint32_t value, uint32_t size)
+{
+    return (value & (size - 1)) == 0;
+}
+
+static inline bool in_handler_mode(CPUState *env)
+{
+    return env->v7m.exception != 0;
+}
+
+static inline bool is_using_process_sp(CPUState *env, bool is_handler, bool is_secure)
+{
+    return !is_handler && (env->v7m.control[is_secure] & 2);
+}
+
+static inline bool is_using_process_sp_current(CPUState *env)
+{
+    return is_using_process_sp(env, in_handler_mode(env), env->secure);
+}
+
+static inline uint32_t *pointer_msp(CPUState *env)
+{
+    if(env->v7m.process_sp) {
+        return &env->v7m.other_sp;
+    } else {
+        return &env->regs[13];
+    }
+}
+
+static inline uint32_t *pointer_psp(CPUState *env)
+{
+    if(env->v7m.process_sp) {
+        return &env->regs[13];
+    } else {
+        return &env->v7m.other_sp;
+    }
+}
+
+static inline void set_msp(CPUState *env, uint32_t value)
+{
+    *pointer_msp(env) = value;
+}
+
+static inline uint32_t get_msp(CPUState *env)
+{
+    return *pointer_msp(env);
+}
+
+static inline void set_psp(CPUState *env, uint32_t value)
+{
+    *pointer_psp(env) = value;
+}
+
+static inline uint32_t get_psp(CPUState *env)
+{
+    return *pointer_psp(env);
+}
+
+static inline bool in_privileged_mode_with_security(CPUState *env, bool is_secure)
+{
+    return in_handler_mode(env) || !(env->v7m.control[is_secure] & 1);
+}
+
+static inline bool in_privileged_mode(CPUState *env)
+{
+    return in_privileged_mode_with_security(env, env->secure);
+}
+
+static inline bool is_requested_exception_priority_negative(CPUState *env, bool secure)
+{
+    /* ARM: IsReqExcPriNeg */
+    return env->v7m.exception == ARMV7M_EXCP_NMI || env->v7m.exception == ARMV7M_EXCP_HARD || env->v7m.faultmask[secure];
+}
+#endif
+
 static inline bool in_user_mode(CPUState *env)
 {
 #ifdef TARGET_PROTO_ARM_M
-    return (env->v7m.exception == 0) && (env->v7m.control[env->secure] & 1);
+    return !in_privileged_mode(env);
 #else
     return (env->uncached_cpsr & CPSR_M) == ARM_CPU_MODE_USR;
 #endif
@@ -624,40 +763,71 @@ static inline bool in_user_mode(CPUState *env)
 #define ARM_VFP_FPINST  9
 #define ARM_VFP_FPINST2 10
 
+/* These ones are M-profile only */
+#define ARM_VFP_FPSCR_NZCVQC 2
+#define ARM_VFP_VPR          12
+#define ARM_VFP_P0           13
+#define ARM_VFP_FPCXT_NS     14
+#define ARM_VFP_FPCXT_S      15
+
+/* Internal value meaning "FPSCR, but we care only about NZCV" */
+#define INTERNAL_VFP_FPSCR_NZCV 0xffff
+
 /* FP fields.  */
-#define ARM_CONTROL_FPCA     2
-#define ARM_CONTROL_SFPA     3
-#define ARM_FPCCR_LSPACT     0
-#define ARM_FPCCR_S          2
-#define ARM_FPCCR_TS         26
-#define ARM_FPCCR_CLRONRETS  27
-#define ARM_FPCCR_CLRONRET   28
-#define ARM_FPCCR_LSPENS     29
-#define ARM_FPCCR_LSPEN      30
-#define ARM_FPCCR_ASPEN      31
-#define ARM_EXC_RETURN_NFPCA 4
-#define ARM_VFP_FPEXC_FPUEN  30
+#define ARM_CONTROL_FPCA    2
+#define ARM_CONTROL_SFPA    3
+#define ARM_FPCCR_LSPACT    0
+#define ARM_FPCCR_S         2
+#define ARM_FPCCR_TS        26
+#define ARM_FPCCR_CLRONRETS 27
+#define ARM_FPCCR_CLRONRET  28
+#define ARM_FPCCR_LSPENS    29
+#define ARM_FPCCR_LSPEN     30
+#define ARM_FPCCR_ASPEN     31
+#define ARM_FPCAR_ADDRESS   3
+#define ARM_VFP_FPEXC_FPUEN 30
+
+#define ARM_EXC_RETURN_ES    0
+#define ARM_EXC_RETURN_SPSEL 2
+#define ARM_EXC_RETURN_MODE  3
+#define ARM_EXC_RETURN_NFPCA 4 /* Also known as EXC_RETURN.FType */
+#define ARM_EXC_RETURN_DCRS  5
+#define ARM_EXC_RETURN_S     6
 
 #define ARM_CONTROL_FPCA_MASK    (1 << ARM_CONTROL_FPCA)
 #define ARM_CONTROL_SFPA_MASK    (1 << ARM_CONTROL_SFPA)
 #define ARM_FPCCR_LSPACT_MASK    (1 << ARM_FPCCR_LSPACT)
 #define ARM_FPCCR_S_MASK         (1 << ARM_FPCCR_S)
+#define ARM_FPCCR_HFRDY_MASK     (1 << 4)
+#define ARM_FPCCR_BFRDY_MASK     (1 << 6)
+#define ARM_FPCCR_SFRDY_MASK     (1 << 7)
+#define ARM_FPCCR_MONRDY_MASK    (1 << 8)
 #define ARM_FPCCR_TS_MASK        (1 << ARM_FPCCR_TS)
 #define ARM_FPCCR_CLRONRETS_MASK (1 << ARM_FPCCR_CLRONRETS)
 #define ARM_FPCCR_CLRONRET_MASK  (1 << ARM_FPCCR_CLRONRET)
 #define ARM_FPCCR_LSPENS_MASK    (1 << ARM_FPCCR_LSPENS)
 #define ARM_FPCCR_LSPEN_MASK     (1 << ARM_FPCCR_LSPEN)
 #define ARM_FPCCR_ASPEN_MASK     (1 << ARM_FPCCR_ASPEN)
-/* Also known as EXC_RETURN.FType */
-#define ARM_EXC_RETURN_NFPCA_MASK        (1 << ARM_EXC_RETURN_NFPCA)
-#define ARM_VFP_FPEXC_FPUEN_MASK         (1 << ARM_VFP_FPEXC_FPUEN)
-#define ARM_FPDSCR_VALUES_MASK           0x07c00000
-#define ARM_EXC_RETURN_HANDLER_MODE_MASK 0x8
+#define ARM_FPCAR_ADDRESS_MASK   (0xfffffff8)
+#define ARM_VFP_FPEXC_FPUEN_MASK (1 << ARM_VFP_FPEXC_FPUEN)
+#define ARM_FPDSCR_VALUES_MASK   0x07c00000
+
+#define ARM_FPCCR_COMMON_READY_MASK (ARM_FPCCR_HFRDY_MASK | ARM_FPCCR_BFRDY_MASK | ARM_FPCCR_SFRDY_MASK | ARM_FPCCR_MONRDY_MASK)
+
+#define ARM_EXC_RETURN_ES_MASK    (1 << ARM_EXC_RETURN_ES)
+#define ARM_EXC_RETURN_SPSEL_MASK (1 << ARM_EXC_RETURN_SPSEL)
+#define ARM_EXC_RETURN_MODE_MASK  (1 << ARM_EXC_RETURN_MODE)
+#define ARM_EXC_RETURN_NFPCA_MASK (1 << ARM_EXC_RETURN_NFPCA)
+#define ARM_EXC_RETURN_DCRS_MASK  (1 << ARM_EXC_RETURN_DCRS)
+#define ARM_EXC_RETURN_S_MASK     (1 << ARM_EXC_RETURN_S)
 
 #define RETPSR_SFPA (1 << 20)
 
 #define ARM_CPACR_CP10      20
 #define ARM_CPACR_CP10_MASK (3 << ARM_CPACR_CP10)
+
+#define ARM_NSACR_CP10      10
+#define ARM_NSACR_CP10_MASK (1 << ARM_NSACR_CP10)
 
 #define ARM_CPN_ACCESS_NONE 0
 #define ARM_CPN_ACCESS_PRIV 1
@@ -764,10 +934,12 @@ static inline int arm_feature(const CPUState *env, int feature)
 #define ARM_CPUID_CORTEXA9       0x410fc090
 #define ARM_CPUID_CORTEXA15      0x412fc0f1
 #define ARM_CPUID_CORTEXM0       0x410cc200
+#define ARM_CPUID_CORTEXM0PLUS   0x410CC601
 #define ARM_CPUID_CORTEXM23      0x411cd200
 #define ARM_CPUID_CORTEXM3       0x410fc231
 #define ARM_CPUID_CORTEXM33      0x411fd210
 #define ARM_CPUID_CORTEXM4       0x410fc240
+#define ARM_CPUID_CORTEXM52      0x630fd243
 #define ARM_CPUID_CORTEXM55      0x411fd221
 #define ARM_CPUID_CORTEXM7       0x411fc272
 #define ARM_CPUID_CORTEXM85      0x411fd230
@@ -886,7 +1058,10 @@ static inline void cpu_get_tb_cpu_state(CPUState *env, target_ulong *pc, target_
     if((env->vfp.xregs[ARM_VFP_FPEXC] & ARM_VFP_FPEXC_FPUEN_MASK)
 #ifdef TARGET_PROTO_ARM_M
        /* We encode "env->secure" before into flags */
+       /* CPU either has to be in privileged mode or have CPACR CP10 field set to allow access from non privileged mode. */
        && (privmode || ((env->v7m.cpacr[env->secure] & ARM_CPACR_CP10_MASK) >> ARM_CPACR_CP10) == ARM_CPN_ACCESS_FULL)
+       /* CPU either has to be in Secure state or have NSACR CP10 field set to allow access from Non-secure state */
+       && (env->secure || (env->v7m.nsacr & ARM_NSACR_CP10_MASK))
 #endif
     ) {
         *flags |= ARM_TBFLAG_VFPEN_MASK;
@@ -896,7 +1071,7 @@ static inline void cpu_get_tb_cpu_state(CPUState *env, target_ulong *pc, target_
 static inline bool is_cpu_event_pending(CPUState *env)
 {
     //  The execution of an SEV instruction on any processor in the multiprocessor system.
-    bool event_pending = env->sev_pending;
+    bool event_pending = env->event_register;
 #ifdef TARGET_PROTO_ARM_M
     //  Any exception entering the Pending state if SEVONPEND in the System Control Register is set.
     event_pending |= env->sev_on_pending && tlib_nvic_get_pending_masked_irq();
@@ -922,7 +1097,6 @@ static inline bool is_cpu_event_pending(CPUState *env)
 static inline bool cpu_has_work(CPUState *env)
 {
     if(env->wfe && is_cpu_event_pending(env)) {
-        env->sev_pending = 0;
         env->wfe = 0;
     }
 
@@ -953,8 +1127,12 @@ static inline void cpu_pc_from_tb(CPUState *env, TranslationBlock *tb)
 #endif
 }
 
+void fp_lsp_save_to_stack(CPUState *env, void *fault_pc);
+void fp_lsp_create_context(CPUState *env);
 void do_v7m_exception_exit(CPUState *env);
 void do_v7m_secure_return(CPUState *env);
+void v7m_set_locked_up(CPUState *env, bool locked_up);
+void v7m_enter_reset_lockup(CPUState *env);
 
 #ifdef TARGET_PROTO_ARM_M
 static inline bool automatic_sleep_after_interrupt(CPUState *env)
@@ -967,12 +1145,13 @@ static inline bool automatic_sleep_after_interrupt(CPUState *env)
 }
 #endif
 
-static inline void find_pending_irq_if_primask_unset(CPUState *env)
+static inline void refresh_pending_irq(void)
 {
 #ifdef TARGET_PROTO_ARM_M
-    if(!(env->v7m.primask[env->secure] & PRIMASK_EN)) {
-        tlib_nvic_find_pending_irq();
-    }
+    /* The NVIC owns the Armv8-M execution-priority calculation, including
+     * both banks of PRIMASK, BASEPRI, and FAULTMASK. Always let it refresh
+     * the external IRQ line after architectural state changes. */
+    tlib_nvic_find_pending_irq();
 #endif
 }
 
@@ -982,6 +1161,11 @@ static inline enum arm_cpu_mode cpu_get_current_execution_mode()
 }
 
 #ifdef TARGET_PROTO_ARM_M
+void switch_v7m_sp(CPUState *env, bool process);
+
+uint32_t ccr_read(CPUState *env, bool is_secure);
+void ccr_write(CPUState *env, uint32_t value, bool is_secure);
+
 static inline uint32_t fpccr_read(CPUState *env, bool is_secure)
 {
     /* Some bits are RES0 [25:11] inclusive */
@@ -991,10 +1175,16 @@ static inline uint32_t fpccr_read(CPUState *env, bool is_secure)
         read_mask ^= ARM_FPCCR_TS_MASK | ARM_FPCCR_S_MASK | ARM_FPCCR_LSPENS_MASK | ARM_FPCCR_CLRONRETS_MASK;
     }
     uint32_t fpccr = env->v7m.fpccr[is_secure] & read_mask;
-    /* LSPEN is not banked, and always readable. Always stored in Secure register */
-    fpccr |= env->v7m.fpccr[M_REG_S] & ARM_FPCCR_LSPEN_MASK;
+    if(!env->v7m.has_trustzone) {
+        /* With no Security Extension there is only one architectural FPCCR.
+         * The implementation still uses the NS array slot for banked fields
+         * and the S slot for fields which would be common. */
+        fpccr |= env->v7m.fpccr[M_REG_COMMON] & (ARM_FPCCR_HFRDY_MASK | ARM_FPCCR_BFRDY_MASK | ARM_FPCCR_MONRDY_MASK);
+    }
+    /* LSPEN is not banked, and always readable */
+    fpccr |= env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_LSPEN_MASK;
     /* Same for CLRONRET */
-    fpccr |= env->v7m.fpccr[M_REG_S] & ARM_FPCCR_CLRONRET_MASK;
+    fpccr |= env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_CLRONRET_MASK;
     return fpccr;
 }
 
@@ -1007,15 +1197,15 @@ static inline void fpccr_write(CPUState *env, uint32_t value, bool is_secure)
         /* These are not banked, but exist only in Secure mode */
         write_mask ^= ARM_FPCCR_TS_MASK | ARM_FPCCR_S_MASK | ARM_FPCCR_LSPENS_MASK | ARM_FPCCR_LSPEN_MASK |
                       ARM_FPCCR_CLRONRETS_MASK | ARM_FPCCR_CLRONRET_MASK;
-        /* LSPEN is only writable if LSPENS is unset. Store it in Secure bank */
-        if((env->v7m.fpccr[M_REG_S] & ARM_FPCCR_LSPENS_MASK) == 0) {
-            env->v7m.fpccr[M_REG_S] =
-                deposit32(env->v7m.fpccr[M_REG_S], ARM_FPCCR_LSPEN, 1, value & ARM_FPCCR_LSPEN_MASK ? 1 : 0);
+        /* LSPEN is only writable if LSPENS is unset */
+        if((env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_LSPENS_MASK) == 0) {
+            env->v7m.fpccr[M_REG_COMMON] =
+                deposit32(env->v7m.fpccr[M_REG_COMMON], ARM_FPCCR_LSPEN, 1, value & ARM_FPCCR_LSPEN_MASK ? 1 : 0);
         }
         /* Similarly for CLRONRETS */
-        if((env->v7m.fpccr[M_REG_S] & ARM_FPCCR_CLRONRETS_MASK) == 0) {
-            env->v7m.fpccr[M_REG_S] =
-                deposit32(env->v7m.fpccr[M_REG_S], ARM_FPCCR_CLRONRET, 1, value & ARM_FPCCR_CLRONRET_MASK ? 1 : 0);
+        if((env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_CLRONRETS_MASK) == 0) {
+            env->v7m.fpccr[M_REG_COMMON] =
+                deposit32(env->v7m.fpccr[M_REG_COMMON], ARM_FPCCR_CLRONRET, 1, value & ARM_FPCCR_CLRONRET_MASK ? 1 : 0);
         }
     }
     env->v7m.fpccr[is_secure] = value & write_mask;
@@ -1061,6 +1251,15 @@ static inline uint32_t pmsav8_idau_sau_get_flags(uint32_t rbar_or_rlar)
 #define FIELD_EX32(variable, register, field) \
     extract32(variable, __REGISTER_##register##_##field##_START, __REGISTER_##register##_##field##_WIDTH)
 
+#define TCG_GEN_FIELD_DP32(result, destination, source, register, field)                      \
+    tcg_gen_deposit_i32(result, destination, source, __REGISTER_##register##_##field##_START, \
+                        __REGISTER_##register##_##field##_WIDTH)
+
+#define TCG_GEN_FIELD_EX32(result, source, register, field) \
+    tcg_gen_extract_i32(result, source, __REGISTER_##register##_##field##_START, __REGISTER_##register##_##field##_WIDTH)
+
+#define FIELD_MASK(register, field) __REGISTER_##register##_##field##_MASK
+
 #define DEBUG_ADDRESS_VALID_VALUE 0b11
 
 FIELD(DBGDRAR, ROMADDR, 12, 20)
@@ -1079,9 +1278,89 @@ FIELD(V7M_VPR, P0, 0, 16)
 FIELD(V7M_VPR, MASK01, 16, 4)
 FIELD(V7M_VPR, MASK23, 20, 4)
 
-FIELD(VFP_FPSCR, VEC_LEN, 16, 3)
-FIELD(VFP_FPSCR, VEC_STRIDE, 20, 2)
+/* FPSCR register */
+FIELD(VFP_FPSCR, IOC, 0, 1)
+FIELD(VFP_FPSCR, DZC, 1, 1)
+FIELD(VFP_FPSCR, OFC, 2, 1)
+FIELD(VFP_FPSCR, UFC, 3, 1)
+FIELD(VFP_FPSCR, IXC, 4, 1)
+/* Bits [6:5] are RES0  on Cortex-M */
+FIELD(VFP_FPSCR, IDC, 7, 1)
+/* Bits [15:8] are RES0 on Cortex-M */
+
+#ifdef TARGET_PROTO_ARM_M
 FIELD(VFP_FPSCR, LTPSIZE, 16, 3)
-FIELD(VFP_FPSCR, QC, 27, 1)
+#else
+FIELD(VFP_FPSCR, VEC_LEN, 16, 3)
+#endif
+
+FIELD(VFP_FPSCR, FZ16, 19, 1)
+
+#ifndef TARGET_PROTO_ARM_M
+FIELD(VFP_FPSCR, VEC_STRIDE, 20, 2)
+#endif /* Bits [21:20] are RES0 on Cortex-M */
+
+FIELD(VFP_FPSCR, RMode, 22, 2)
+FIELD(VFP_FPSCR, FZ, 24, 1)
+FIELD(VFP_FPSCR, DN, 25, 1)
+FIELD(VFP_FPSCR, AHP, 26, 1)
+FIELD(VFP_FPSCR, QC, 27, 1) /* RES0 if MVE is not implemented */
+FIELD(VFP_FPSCR, V, 28, 1)
+FIELD(VFP_FPSCR, C, 29, 1)
+FIELD(VFP_FPSCR, Z, 30, 1)
+FIELD(VFP_FPSCR, N, 31, 1)
+
+FIELD(VFP_FPSCR, NZCV, 28, 4)
+FIELD(VFP_FPSCR, NZCVQC, 27, 5)
+
+/* v7M FPCCR bits */
+FIELD(V7M_FPCCR, LSPACT, 0, 1)
+FIELD(V7M_FPCCR, USER, 1, 1)
+FIELD(V7M_FPCCR, S, 2, 1) /* not banked */
+FIELD(V7M_FPCCR, THREAD, 3, 1)
+FIELD(V7M_FPCCR, HFRDY, 4, 1) /* not banked */
+FIELD(V7M_FPCCR, MMRDY, 5, 1)
+FIELD(V7M_FPCCR, BFRDY, 6, 1)  /* not banked */
+FIELD(V7M_FPCCR, SFRDY, 7, 1)  /* not banked */
+FIELD(V7M_FPCCR, MONRDY, 8, 1) /* not banked */
+FIELD(V7M_FPCCR, SPLIMVIOL, 9, 1)
+FIELD(V7M_FPCCR, UFRDY, 10, 1)
+FIELD(V7M_FPCCR, RES0, 11, 15)
+FIELD(V7M_FPCCR, TS, 26, 1)        /* not banked */
+FIELD(V7M_FPCCR, CLRONRETS, 27, 1) /* not banked */
+FIELD(V7M_FPCCR, CLRONRET, 28, 1)  /* not banked */
+FIELD(V7M_FPCCR, LSPENS, 29, 1)    /* not banked */
+FIELD(V7M_FPCCR, LSPEN, 30, 1)     /* not banked */
+FIELD(V7M_FPCCR, ASPEN, 31, 1)
+
+/* v7M CONTROL bits */
+FIELD(V7M_CONTROL, nPRIV, 0, 1)
+FIELD(V7M_CONTROL, SPSEL, 1, 1)
+FIELD(V7M_CONTROL, FPCA, 2, 1) /* not banked */
+FIELD(V7M_CONTROL, SFPA, 3, 1) /* not banked */
+FIELD(V7M_CONTROL, BTI_EN, 4, 1)
+FIELD(V7M_CONTROL, UBTI_EN, 5, 1)
+FIELD(V7M_CONTROL, PAC_EN, 6, 1)
+FIELD(V7M_CONTROL, UPAC_EN, 7, 1)
+/* Bits [31:8] are RES0 on Cortex-M */
+
+/* V7M CCR bits */
+FIELD(V7M_CCR, NONBASETHRDENA, 0, 1) /* RES1 on Armv8M */
+FIELD(V7M_CCR, USERSETMPEND, 1, 1)
+/* [2] RES0 */
+FIELD(V7M_CCR, UNALIGN_TRP, 3, 1)
+FIELD(V7M_CCR, DIV_0_TRP, 4, 1)
+FIELD(V7M_CCR, BFHFNMIGN, 8, 1) /* not banked */
+FIELD(V7M_CCR, STKALIGN, 9, 1)  /* RES1 on Armv8M */
+FIELD(V7M_CCR, STKOFHFNMIGN, 10, 1)
+/* [15:11] RES0 */
+FIELD(V7M_CCR, DC, 16, 1)
+FIELD(V7M_CCR, IC, 17, 1)
+FIELD(V7M_CCR, BP, 18, 1)
+FIELD(V7M_CCR, LOB, 19, 1)
+FIELD(V7M_CCR, TRD, 20, 1) /* not banked */
+/* [31:21] RES0 */
+
+#define V7M_CCR_NOT_BANKED_FIELDS (FIELD_MASK(V7M_CCR, BFHFNMIGN) | FIELD_MASK(V7M_CCR, TRD))
 
 #undef FIELD
