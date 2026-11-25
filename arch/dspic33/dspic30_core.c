@@ -47,6 +47,7 @@ static int64_t acc_set_part(int64_t acc, int part, uint16_t v)
 int dspic30_core_read16(dspic30_state *s, uint32_t addr, uint16_t *v)
 {
     addr &= 0xFFFE;
+    if(addr == 0x0080) { *v = s->intcon1 & 0x871E; return 1; }
     if(addr >= 0x0054) {
         if(addr < 0x0080) { *v = 0; return 1; }   /* unimplemented core SFR space */
         return 0;
@@ -58,7 +59,7 @@ int dspic30_core_read16(dspic30_state *s, uint32_t addr, uint16_t *v)
     case 0x28: case 0x2A: case 0x2C: *v = acc_part(s->acc[1], (addr - 0x28) >> 1); break;
     case 0x2E: *v = (uint16_t)s->pc; break;
     case 0x30: *v = (uint16_t)((s->pc >> 16) & 0x7F); break;
-    case 0x32: *v = s->tblpag & 0x7F; break;
+    case 0x32: *v = s->tblpag & 0xFF; break;
     case 0x34: *v = s->psvpag & 0xFF; break;
     case 0x36: *v = s->rcount & 0x3FFF; break;
     case 0x38: *v = s->dcount & 0x3FFF; break;
@@ -84,6 +85,7 @@ int dspic30_core_read16(dspic30_state *s, uint32_t addr, uint16_t *v)
 int dspic30_core_write16(dspic30_state *s, uint32_t addr, uint16_t v)
 {
     addr &= 0xFFFE;
+    if(addr == 0x0080) { s->intcon1 = v & 0x871E; return 1; }
     if(addr >= 0x0054) {
         return addr < 0x0080;                     /* writes to the gap are ignored */
     }
@@ -93,7 +95,7 @@ int dspic30_core_write16(dspic30_state *s, uint32_t addr, uint16_t v)
     case 0x22: case 0x24: case 0x26: s->acc[0] = acc_set_part(s->acc[0], (addr - 0x22) >> 1, v); break;
     case 0x28: case 0x2A: case 0x2C: s->acc[1] = acc_set_part(s->acc[1], (addr - 0x28) >> 1, v); break;
     case 0x2E: case 0x30: break;                  /* PCL/PCH are read-only */
-    case 0x32: s->tblpag = v & 0x7F; break;
+    case 0x32: s->tblpag = v & 0xFF; break;
     case 0x34: s->psvpag = v & 0xFF; break;
     case 0x36: s->rcount = v & 0x3FFF; break;
     case 0x38: s->dcount = v & 0x3FFF; break;
@@ -621,7 +623,7 @@ static void op_tbl(ctx_t *c, uint32_t insn)
     if(op == 0xBA) {                                                  /* TBLRDL/H */
         opnd_t src = ea(c, F(6, 4), F(3, 0), byte, 0);
         uint32_t ws = src.direct ? c->s->w[src.reg] : src.addr;
-        uint32_t pa = ((uint32_t)(c->s->tblpag & 0x7F) << 16) | (ws & 0xFFFE);
+        uint32_t pa = ((uint32_t)(c->s->tblpag & 0xFF) << 16) | (ws & 0xFFFE);
         uint32_t word = c->b->prog_rd(c->b->ctx, pa) & 0xFFFFFF;
         uint32_t v;
         if(!high) v = byte ? ((ws & 1) ? (word >> 8) & 0xFF : word & 0xFF) : (word & 0xFFFF);
@@ -631,7 +633,7 @@ static void op_tbl(ctx_t *c, uint32_t insn)
         uint32_t v = opnd_rd(c, ea(c, F(6, 4), F(3, 0), byte, 0), byte);
         opnd_t dst = ea_dst(c, F(13, 11), F(10, 7), byte, 0);
         uint32_t wd = dst.direct ? c->s->w[dst.reg] : dst.addr;
-        uint32_t pa = ((uint32_t)(c->s->tblpag & 0x7F) << 16) | (wd & 0xFFFF);
+        uint32_t pa = ((uint32_t)(c->s->tblpag & 0xFF) << 16) | (wd & 0xFFFF);
         if(c->b->prog_wr) c->b->prog_wr(c->b->ctx, pa, (uint16_t)v, high, byte);
     }
     c->cycles = 2;

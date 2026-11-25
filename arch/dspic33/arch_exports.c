@@ -41,6 +41,18 @@ void tlib_set_altivt(int32_t enabled)
 }
 EXC_VOID_1(tlib_set_altivt, int32_t, enabled)
 
+void tlib_raise_trap(int32_t n)
+{
+    static const uint16_t status[5] = { 0, D30_INTCON1_OSCFAIL, D30_INTCON1_ADDRERR, D30_INTCON1_STKERR, D30_INTCON1_MATHERR };
+    if(n < 1 || n > 4) {
+        return;
+    }
+    cpu->d30.intcon1 |= status[n];
+    cpu->d30.pending_traps |= 1u << n;
+    cpu->wfi = 0;
+}
+EXC_VOID_1(tlib_raise_trap, int32_t, n)
+
 int32_t tlib_get_cpu_priority(void)
 {
     return dspic30_cpu_priority(&cpu->d30);

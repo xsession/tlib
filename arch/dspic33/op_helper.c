@@ -66,6 +66,11 @@ static inline void declare_executed(CPUState *env, uint32_t executed)
 uint32_t HELPER(step)(CPUState *env, uint32_t index)
 {
     dspic30_state *s = &env->d30;
+    if(s->pending_traps && dspic30_service_traps(s, &dspic_bus)) {
+        env->pc = dspic_bus_pc(s->pc);
+        declare_executed(env, index);
+        cpu_loop_exit(env);
+    }
     uint32_t start = env->pc;
     if(env->power_save) {
         env->power_save = 0;
