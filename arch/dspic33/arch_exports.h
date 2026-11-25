@@ -1,19 +1,25 @@
 #pragma once
 
 /*
- * dsPIC33 architecture exports — C functions callable from C# via [Import].
+ * dsPIC exports — called from C# via [Import].
  *
- * Copyright (c) Antmicro
+ * Copyright (c) Antmicro, (c) 2026 embeddyn contributors
  * This file is licensed under the MIT License.
  */
 
 #include <stdint.h>
 
-/* Set the PC to a specific byte address (e.g. after a Reset vector lookup). */
+/* Bus address of the next instruction (DSPIC_PROG_BASE + 2 * ISA address). */
 void tlib_set_entry_point(uint32_t entry_point);
-
-/* Clear the WFI (Wait-For-Interrupt) sleep flag — resumes execution. */
 void tlib_clear_wfi(void);
-
-/* Set the WFI flag — halts execution until an interrupt arrives. */
 void tlib_set_wfi(void);
+
+/* The interrupt controller publishes its highest-priority pending, enabled interrupt:
+ * irq = IVT entry - 8 (0 = INT0), priority 1..7; irq < 0 when none. */
+void tlib_set_pending_interrupt(int32_t irq, int32_t priority);
+
+/* INTCON2.ALTIVT, owned by the interrupt controller. */
+void tlib_set_altivt(int32_t enabled);
+
+/* Current CPU priority 0..15 (SR.IPL and CORCON.IPL3). */
+int32_t tlib_get_cpu_priority(void);
