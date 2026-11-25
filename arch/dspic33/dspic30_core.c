@@ -47,7 +47,7 @@ static int64_t acc_set_part(int64_t acc, int part, uint16_t v)
 int dspic30_core_read16(dspic30_state *s, uint32_t addr, uint16_t *v)
 {
     addr &= 0xFFFE;
-    if(addr == 0x0080) { *v = s->intcon1 & 0x871E; return 1; }
+    if(addr == 0x0080) { *v = s->intcon1 & s->intcon1_mask; return 1; }
     if(addr >= 0x0054) {
         if(addr < 0x0080) { *v = 0; return 1; }   /* unimplemented core SFR space */
         return 0;
@@ -76,7 +76,7 @@ int dspic30_core_read16(dspic30_state *s, uint32_t addr, uint16_t *v)
     case 0x4E: *v = s->ymodend; break;
     case 0x50: *v = s->xbrev; break;
     case 0x52: *v = s->disicnt & 0x3FFF; break;
-    case 0x80: *v = s->intcon1 & 0x871E; break;
+    case 0x80: *v = s->intcon1 & s->intcon1_mask; break;
     default: *v = 0; break;
     }
     return 1;
@@ -85,7 +85,7 @@ int dspic30_core_read16(dspic30_state *s, uint32_t addr, uint16_t *v)
 int dspic30_core_write16(dspic30_state *s, uint32_t addr, uint16_t v)
 {
     addr &= 0xFFFE;
-    if(addr == 0x0080) { s->intcon1 = v & 0x871E; return 1; }
+    if(addr == 0x0080) { s->intcon1 = v & s->intcon1_mask; return 1; }
     if(addr >= 0x0054) {
         return addr < 0x0080;                     /* writes to the gap are ignored */
     }
@@ -122,7 +122,7 @@ int dspic30_core_write16(dspic30_state *s, uint32_t addr, uint16_t v)
     case 0x4E: s->ymodend = v | 1; break;
     case 0x50: s->xbrev = v; break;
     case 0x52: s->disicnt = v & 0x3FFF; break;
-    case 0x80: s->intcon1 = v & 0x871E; break;
+    case 0x80: s->intcon1 = v & s->intcon1_mask; break;
     default: break;
     }
     return 1;
@@ -137,6 +137,9 @@ static void trap(ctx_t *c, int n)
     static const uint16_t status[5] = { 0, D30_INTCON1_OSCFAIL, D30_INTCON1_ADDRERR, D30_INTCON1_STKERR,
                                         D30_INTCON1_MATHERR };
     c->s->intcon1 |= (n >= 1 && n <= 4) ? status[n] : 0;
+    if(n == D30_TRAP_DMA && c->s->family33f) {
+        c->s->intcon1 |= D30_INTCON1_DMACERR;
+    }
     c->s->pending_traps |= 1u << n;
 }
 
@@ -588,6 +591,7 @@ static void op_div(ctx_t *c, uint32_t insn, int *repeat_first)
     int ov = 0;
     uint32_t q, r;
     if(divisor == 0 || (!unsig && (uint16_t)divisor == 0)) {
+        if(s->family33f) { s->intcon1 |= D30_INTCON1_DIV0ERR; }
         trap(c, D30_TRAP_MATH);
         return;
     }
@@ -804,6 +808,15 @@ static void math_error(ctx_t *c)
     trap(c, D30_TRAP_MATH);
 }
 
+/* dsPIC33F records why: DIV0ERR, SFTACERR, OVAERR/OVBERR, COVAERR/COVBERR */
+static void math_error_cause(ctx_t *c, uint16_t cause)
+{
+    if(c->s->family33f) {
+        c->s->intcon1 |= cause;
+    }
+    math_error(c);
+}
+
 static void acc_summary(ctx_t *c)
 {
     uint16_t sr = (uint16_t)(SR(c) & ~(D30_SR_OAB | D30_SR_SAB));
@@ -831,11 +844,11 @@ static void acc_store(ctx_t *c, int b, int64_t r)
         r = sext40(r);
         SR(c) |= sflag;
         catastrophic = 1;
-        if(s->intcon1 & D30_INTCON1_COVTE) math_error(c);
+        if(s->intcon1 & D30_INTCON1_COVTE) math_error_cause(c, b ? D30_INTCON1_COVBERR : D30_INTCON1_COVAERR);
     }
     int guard = catastrophic || r > ACC32_MAX || r < ACC32_MIN;
     set_flag(c, oflag, guard);
-    if(guard && (s->intcon1 & (b ? D30_INTCON1_OVBTE : D30_INTCON1_OVATE))) math_error(c);
+    if(guard && (s->intcon1 & (b ? D30_INTCON1_OVBTE : D30_INTCON1_OVATE))) math_error_cause(c, b ? D30_INTCON1_OVBERR : D30_INTCON1_OVAERR);
     s->acc[b] = r;
     acc_summary(c);
 }
@@ -984,7 +997,7 @@ static void acc_shift(ctx_t *c, int b, int n)
     int64_t a = s->acc[b], r;
     int update = 1;
     if(n > 16 || n < -16) {
-        math_error(c);
+        math_error_cause(c, D30_INTCON1_SFTACERR);
         update = 0;
         n = n > 40 ? 40 : n < -40 ? -40 : n;
     }
@@ -1000,13 +1013,13 @@ static void acc_shift(ctx_t *c, int b, int n)
             }
         } else if(ov40) {
             SR(c) |= sflag;
-            if(s->intcon1 & D30_INTCON1_COVTE) math_error(c);
+            if(s->intcon1 & D30_INTCON1_COVTE) math_error_cause(c, b ? D30_INTCON1_COVBERR : D30_INTCON1_COVAERR);
         }
     }
     r = sext40(r);
     int guard = r > ACC32_MAX || r < ACC32_MIN;
     set_flag(c, oflag, guard);
-    if(guard && (s->intcon1 & (b ? D30_INTCON1_OVBTE : D30_INTCON1_OVATE))) math_error(c);
+    if(guard && (s->intcon1 & (b ? D30_INTCON1_OVBTE : D30_INTCON1_OVATE))) math_error_cause(c, b ? D30_INTCON1_OVBERR : D30_INTCON1_OVAERR);
     if(update) s->acc[b] = r;
     acc_summary(c);
 }
@@ -1056,6 +1069,8 @@ void dspic30_reset(dspic30_state *s)
     memset(s, 0, sizeof(*s));
     s->w[15] = 0x0800;
     s->corcon = D30_CORCON_SATDW;                 /* reset value 0x0020 */
+    s->intcon1_mask = 0x871E;                     /* dsPIC30F; the glue sets the 33F values */
+    s->aivt_base = 0x84;
     s->ydata_start = 0x1000;
     s->ydata_end = 0x17FF;
     s->doend = 0;
@@ -1081,16 +1096,16 @@ static void vector_to(ctx_t *c, uint32_t vector_addr, int priority)
 void dspic30_take_interrupt(dspic30_state *s, const dspic30_bus *bus, int irq, int priority)
 {
     ctx_t c = { s, bus, 0, 0, 0, 0, 0 };
-    uint32_t base = s->altivt ? 0x84u : 0x04u;
+    uint32_t base = s->altivt ? s->aivt_base : 0x04u;
     vector_to(&c, base + 2u * (uint32_t)(8 + irq), priority);
 }
 
 int dspic30_service_traps(dspic30_state *s, const dspic30_bus *bus)
 {
-    static const int prio[8] = { 0, 14, 13, 12, 11, 0, 0, 0 };
+    static const int prio[8] = { 0, 14, 13, 12, 11, 10, 0, 0 };
     uint32_t pending = s->pending_traps;
     int best = -1;
-    for(int n = 1; n <= 4; n++) {
+    for(int n = 1; n <= 5; n++) {
         if((pending & (1u << n)) && (best < 0 || prio[n] > prio[best])) best = n;
     }
     if(best < 0 || prio[best] <= dspic30_cpu_priority(s)) {
@@ -1098,7 +1113,7 @@ int dspic30_service_traps(dspic30_state *s, const dspic30_bus *bus)
     }
     s->pending_traps &= ~(1u << best);
     ctx_t c = { s, bus, 0, 0, 0, 0, 0 };
-    uint32_t base = s->altivt ? 0x84u : 0x04u;
+    uint32_t base = s->altivt ? s->aivt_base : 0x04u;
     vector_to(&c, base + 2u * (uint32_t)best, prio[best]);
     return 1;
 }

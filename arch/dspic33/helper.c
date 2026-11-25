@@ -11,12 +11,18 @@
 
 /* Y data space per device (MAC-class prefetches). */
 static uint16_t ydata_start = 0x1000, ydata_end = 0x17FF;
+static uint8_t family33f;
 
 void dspic_reset_core(CPUState *env)
 {
     dspic30_reset(&env->d30);
     env->d30.ydata_start = ydata_start;
     env->d30.ydata_end = ydata_end;
+    if(family33f) {
+        env->d30.family33f = 1;
+        env->d30.intcon1_mask = 0xFFFE;       /* all trap enables and cause bits */
+        env->d30.aivt_base = 0x104;
+    }
     env->pc = dspic_bus_pc(0);
     env->pending_irq = -1;
     env->pending_priority = 0;
@@ -36,6 +42,14 @@ int cpu_init(const char *cpu_model)
     if(cpu_model && strstr(cpu_model, "30f6")) {
         ydata_start = 0x1800;
         ydata_end = 0x27FF;
+    }
+    /* dsPIC33FJ128MC802/GP802/GM802 (16 KB RAM): Y RAM 0x2800-0x47FF, the 2 KB DMA RAM at its top */
+    if(cpu_model && strstr(cpu_model, "33fj128")) {
+        family33f = 1;
+        ydata_start = 0x2800;
+        ydata_end = 0x47FF;
+    } else if(cpu_model && strstr(cpu_model, "33f")) {
+        family33f = 1;
     }
     cpu_reset(cpu);
     return 0;

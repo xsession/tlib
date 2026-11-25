@@ -61,12 +61,21 @@
 #define D30_INTCON1_OVBTE   (1u << 9)
 #define D30_INTCON1_OVATE   (1u << 10)
 #define D30_INTCON1_NSTDIS  (1u << 15)
+/* dsPIC33F only: trap cause bits */
+#define D30_INTCON1_DMACERR  (1u << 5)
+#define D30_INTCON1_DIV0ERR  (1u << 6)
+#define D30_INTCON1_SFTACERR (1u << 7)
+#define D30_INTCON1_COVBERR  (1u << 11)
+#define D30_INTCON1_COVAERR  (1u << 12)
+#define D30_INTCON1_OVBERR   (1u << 13)
+#define D30_INTCON1_OVAERR   (1u << 14)
 
 /* Traps (bit index = vector number in the IVT, address 0x000004 + 2*n) */
 #define D30_TRAP_OSC    1
 #define D30_TRAP_ADDR   2
 #define D30_TRAP_STACK  3
 #define D30_TRAP_MATH   4
+#define D30_TRAP_DMA    5   /* dsPIC33F: DMA controller error */
 
 /* Step results (bit flags) */
 #define D30_EV_NONE      0u
@@ -108,6 +117,11 @@ typedef struct dspic30_state {
     uint16_t shadow_w[4];
     uint16_t shadow_sr;
     uint16_t intcon1;       /* INTCON1: trap enables and status (core-owned) */
+    /* family: dsPIC30F (0) or dsPIC33F (1): INTCON1 bits, math-error causes, DMA trap,
+     * alternate vector table base (0x84 / 0x104). Set by the glue from the CPU type. */
+    uint8_t  family33f;
+    uint16_t intcon1_mask;
+    uint16_t aivt_base;
     /* Y data space (MAC-class prefetches: X must lie outside it, Y inside; else address error).
      * dsPIC30F5011: 0x1000-0x17FF (set by dspic30_reset). */
     uint16_t ydata_start, ydata_end;
