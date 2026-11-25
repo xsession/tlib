@@ -605,8 +605,8 @@ int c28_interrupt(c28_state *s, const c28_bus *b)
     /* INT1 highest ... INT14, DLOGINT, RTOSINT */
     int bit = __builtin_ctz(pending);
     s->ifr &= ~(1u << bit);
+    enter_isr(s, b, C28_VEC_INT1 + bit, s->pc);   /* saves IER with the bit still set */
     s->ier &= ~(1u << bit);
-    enter_isr(s, b, C28_VEC_INT1 + bit, s->pc);
     return 1;
 }
 
@@ -765,12 +765,14 @@ static void exec_base(c28_state *s, const c28_bus *b, c28_insn *d, uint32_t pc, 
             vec = 1 + (int)F('N');          /* INT1..INT14, DLOGINT, RTOSINT */
             if(vec <= 16) {
                 s->ifr &= ~(1u << (vec - 1));
-                s->ier &= ~(1u << (vec - 1));
             }
         } else {
             vec = d->op == OP_INTR_NMI ? C28_VEC_NMI : C28_VEC_EMUINT;
         }
         enter_isr(s, b, vec, *next);
+        if(d->op == OP_INTR && vec <= 16) {
+            s->ier &= ~(1u << (vec - 1));   /* after the context save, as for hardware interrupts */
+        }
         *next = s->pc;
         *ev |= C28_EV_INTR;
         return;
