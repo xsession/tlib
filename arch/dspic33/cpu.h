@@ -62,6 +62,7 @@ typedef struct CPUState {
      * vector number (IVT entry 8 + irq) and priority 1..7, or irq -1 when none. */
     int32_t pending_irq;
     int32_t pending_priority;
+    uint32_t power_save;         /* 1 between PWRSAV and wake-up */
 
     /* For the register interface: 32-bit views of 16-bit state, refreshed on access. */
     uint32_t reg_view;

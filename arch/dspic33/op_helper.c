@@ -67,6 +67,10 @@ uint32_t HELPER(step)(CPUState *env, uint32_t index)
 {
     dspic30_state *s = &env->d30;
     uint32_t start = env->pc;
+    if(env->power_save) {
+        env->power_save = 0;
+        tlib_dspic_wake();
+    }
     s->pc = dspic_isa_pc(start);
     uint8_t op = (uint8_t)(s->last_insn = 0, ldl_code(start) >> 16);
     uint32_t next = start + ((op == 0x02 || op == 0x04 || op == 0x08) ? 8 : 4);
@@ -94,6 +98,7 @@ uint32_t HELPER(step)(CPUState *env, uint32_t index)
     }
     if(ev & (D30_EV_SLEEP | D30_EV_IDLE)) {
         env->wfi = 1;
+        env->power_save = 1;
         if(ev & D30_EV_SLEEP) {
             tlib_on_cpu_power_down();
         } else {
@@ -152,6 +157,10 @@ int process_interrupt(int interrupt_request, CPUState *env)
         dspic30_state *s = &env->d30;
         int irq = env->pending_irq, prio = env->pending_priority;
         if(irq >= 0 && prio > dspic30_cpu_priority(s) && !(s->disicnt && prio < 7)) {
+            if(env->power_save) {
+                env->power_save = 0;
+                tlib_dspic_wake();
+            }
             s->pc = dspic_isa_pc(env->pc);
             dspic30_take_interrupt(s, &dspic_bus, irq, prio);
             if(s->intcon1 & D30_INTCON1_NSTDIS) {

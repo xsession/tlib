@@ -21,6 +21,9 @@ void tlib_on_cpu_power_down(void);
 #define DSPIC_RESET_TRAP     2
 void tlib_dspic_reset_request(int32_t reason);
 
+/* The CPU left Sleep/Idle (first instruction or interrupt after PWRSAV). */
+void tlib_dspic_wake(void);
+
 /* CLRWDT executed. */
 void tlib_dspic_clrwdt(void);
 

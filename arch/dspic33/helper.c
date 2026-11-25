@@ -20,6 +20,7 @@ void dspic_reset_core(CPUState *env)
     env->pc = dspic_bus_pc(0);
     env->pending_irq = -1;
     env->pending_priority = 0;
+    env->power_save = 0;
 }
 
 void cpu_reset(CPUState *env)
