@@ -1,7 +1,7 @@
 /*
- * TMS320C28x (C2000) op_helper implementations.
+ * C2000 helpers: one instruction of the c28x_core interpreter per call, interrupts.
  *
- * Copyright (c) Antmicro
+ * Copyright (c) Antmicro, (c) 2026 embeddyn contributors
  * This file is licensed under the MIT License.
  */
 #include "cpu.h"
@@ -10,117 +10,160 @@
 #define HELPER_H
 #include "helper.h"
 
-void helper_c2000_al_ld(CPUState *env, uint32_t n)
+/* ---- the core's memory callbacks: word address a is bus byte address 2a ---- */
+
+static uint16_t bus_rd16(void *ctx, uint32_t a)
 {
-    /* MOV AL, *XARn : AL <- low byte of word at XARn */
-    uint16_t w = lduw_phys(env->xar[n & 7]);
-    env->acc = (env->acc & 0xFFFFFF00u) | (w & 0xFFu);
+    return (uint16_t)lduw_data(a << 1);
 }
 
-void helper_c2000_al_st(CPUState *env, uint32_t n)
+static void bus_wr16(void *ctx, uint32_t a, uint16_t v)
 {
-    /* MOV *XARn, AL : low byte of word at XARn <- AL */
-    target_phys_addr_t a = env->xar[n & 7];
-    uint16_t w = lduw_phys(a);
-    stw_phys(a, (uint16_t)((w & 0xFF00u) | (env->acc & 0xFFu)));
+    stw_data(a << 1, v);
 }
 
-static void raise_exception(CPUState *env, uint32_t trap)
+static uint32_t bus_rd32(void *ctx, uint32_t a)
 {
-    env->exception_index = trap;
-    cpu_loop_exit(env);
+    return (uint32_t)ldl_data(a << 1);
 }
 
-void HELPER(raise_exception)(CPUState *env, uint32_t trap)
+static void bus_wr32(void *ctx, uint32_t a, uint32_t v)
 {
-    raise_exception(env, trap);
+    stl_data(a << 1, v);
 }
 
-void HELPER(idle)(CPUState *env)
+static uint16_t bus_fetch(void *ctx, uint32_t a)
 {
-    tlib_on_cpu_halted();
-    env->wfi = 1;
-    cpu_loop_exit(env);
+    return (uint16_t)lduw_code(a << 1);
 }
 
-void HELPER(check_align)(CPUState *env, target_ulong addr, uint32_t align)
+static uint32_t bus_vector(void *ctx, int vec)
 {
-    if(addr & align) {
-        raise_exception(env, EXCP_UNDEF);
+    int32_t v = tlib_c2000_vector(vec);
+    if(v >= 0) {
+        return (uint32_t)v;
+    }
+    /* no PIE answer: the CPU vector table (VMAP selects 0x3FFFC0 or 0x000000) */
+    uint32_t base = (cpu->c28.st1 & C28_ST1_VMAP) ? 0x3FFFC0 : 0x000000;
+    return bus_rd32(ctx, base + 2 * vec) & 0x3FFFFF;
+}
+
+const c28_bus c2000_bus = { NULL, bus_rd16, bus_wr16, bus_rd32, bus_wr32, bus_fetch, bus_vector, NULL, NULL };
+
+void c2000_update_irq(CPUState *env)
+{
+    if((env->c28.ifr & env->c28.ier) || env->nmi_pending) {
+        env->interrupt_request |= CPU_INTERRUPT_HARD;
+    } else {
+        env->interrupt_request &= ~CPU_INTERRUPT_HARD;
     }
 }
 
-void do_unaligned_access(CPUState *env, target_ulong vaddr,
-                         int access_type, int mmu_idx, uintptr_t retaddr)
+static void raise_exception(CPUState *env, uint32_t index)
 {
-    raise_exception(env, EXCP_UNDEF);
+    env->exception_index = index;
+    cpu_loop_exit(env);
 }
 
-void arch_raise_mmu_fault_exception(CPUState *env, int errcode,
-                                    int access_type, target_ulong address,
-                                    void *retaddr)
+void HELPER(raise_exception)(CPUState *env, uint32_t index)
 {
-    env->exception_index = EXCP_UNDEF;
+    raise_exception(env, index);
+}
+
+/* Execute one instruction. `index` is its position in the translation block (0-based).
+ * Returns 1 when execution continues at the next sequential instruction, 0 otherwise
+ * (branch, RPTB loop, interrupt now pending); the block then ends. */
+uint32_t HELPER(step)(CPUState *env, uint32_t index)
+{
+    c28_state *s = &env->c28;
+    uint32_t start = env->pc;
+    uint32_t ier_before = s->ier, st1_before = s->st1;
+    s->pc = c2000_word_pc(start);
+    uint32_t ev = c28_step(s, &c2000_bus);
+    env->instructions_count_declaration = index + 1;
+    if(s->cycles > 1) {
+        /* RPT: the repeated instruction counts each iteration */
+        env->instructions_count_declaration += s->cycles - 1;
+    }
+    env->pc = c2000_bus_pc(s->pc);
+    if(ev & C28_EV_IDLE) {
+        env->wfi = 1;
+        env->idle = 1;
+        tlib_on_cpu_halted();
+        cpu_loop_exit(env);
+    }
+    if(ev & C28_EV_BREAK) {
+        tlib_c2000_estop(s->last_w1 == 0x7625 ? 0 : 1);
+    }
+    if(ev & C28_EV_RESET) {
+        tlib_c2000_reset_request();
+        env->wfi = 1;
+        cpu_loop_exit(env);
+    }
+    if(ev & C28_EV_ILLEGAL) {
+        tlib_printf(LOG_LEVEL_WARNING, "C28x: illegal instruction 0x%04X at 0x%06X", s->last_w1, c2000_word_pc(start));
+    }
+    if(s->ier != ier_before || ((st1_before ^ s->st1) & C28_ST1_INTM) || (ev & C28_EV_INTR)) {
+        c2000_update_irq(env);
+        if((s->ifr & s->ier) && !(s->st1 & C28_ST1_INTM)) {
+            return 0;   /* let the main loop take the interrupt */
+        }
+    }
+    return (ev & C28_EV_BRANCH) ? 0 : 1;
+}
+
+void do_unaligned_access(CPUState *env, target_ulong vaddr, int access_type, int mmu_idx, uintptr_t retaddr)
+{
+}
+
+void arch_raise_mmu_fault_exception(CPUState *env, int errcode, int access_type, target_ulong address, void *retaddr)
+{
     cpu_loop_exit_restore(env, (uintptr_t)retaddr, access_type != 2);
 }
 
-int arch_tlb_fill(CPUState *env, target_ulong addr, int access_type,
-                  int mmu_idx, void *retaddr, int no_page_fault,
+int arch_tlb_fill(CPUState *env, target_ulong addr, int access_type, int mmu_idx, void *retaddr, int no_page_fault,
                   int access_width, target_phys_addr_t *paddr)
 {
-    return cpu_handle_mmu_fault(env, addr, access_type, mmu_idx,
-                                access_width, no_page_fault, paddr);
+    return cpu_handle_mmu_fault(env, addr, access_type, mmu_idx, access_width, no_page_fault, paddr);
 }
 
-/* ------------------------------------------------------------------ */
-/* Interrupt dispatch                                                  */
-/* ------------------------------------------------------------------ */
-
-void do_interrupt(CPUState *cpu_state)
+void do_interrupt(CPUState *env)
 {
-    int vector = cpu_state->exception_index;
+    env->exception_index = -1;
+}
 
-    if(vector >= EXCP_PIE_INT) {
-        /* PIE multiplexed interrupt — the PIE controller provides the ISR address */
-        /* Save return context: push PC, push ST0/ST1 */
-        uint32_t sp = cpu_state->sp;
-
-        /* C2000 stack grows up; SP points to next free word */
-        stw_phys((target_phys_addr_t)(sp * 2),       (uint16_t)(cpu_state->st0));
-        stw_phys((target_phys_addr_t)((sp + 1) * 2), (uint16_t)(cpu_state->st1));
-        stw_phys((target_phys_addr_t)((sp + 2) * 2), (uint16_t)(cpu_state->pc & 0xFFFF));
-        stw_phys((target_phys_addr_t)((sp + 3) * 2), (uint16_t)((cpu_state->pc >> 16) & 0x3F));
-        cpu_state->sp = sp + 4;
-        cpu_state->rpc = cpu_state->pc;  /* ISR returns via LRETR -> RPC */
-
-        /* Fetch vector from PIE vector table (based at 0xD00 in C28x word addresses) */
-        uint32_t pie_base = 0xD00u;
-        uint32_t vec_idx  = (uint32_t)(vector - EXCP_PIE_INT);
-        uint32_t vec_addr = pie_base + vec_idx * 2;
-        uint32_t lo = lduw_phys((target_phys_addr_t)(vec_addr * 2));
-        uint32_t hi = lduw_phys((target_phys_addr_t)((vec_addr + 1) * 2));
-        cpu_state->pc = (lo | (hi << 16)) * 2;   /* byte address */
-
-        tlib_acknowledge_interrupt(vec_idx + 1);  /* GPIO number = vec_idx + 1 (input 0 is NMI-class, not dispatched) */
-    } else if(vector >= EXCP_INT1 && vector <= EXCP_INT14) {
-        /* CPU-level interrupt (INT1–INT14).  Vector table at 0x3F FFxx */
-        uint32_t cpu_vect_base = 0x3FFFC0u;      /* byte address */
-        uint32_t vec_idx       = (uint32_t)(vector - EXCP_INT1);
-        uint32_t vec_addr      = cpu_vect_base + vec_idx * 4;
-
-        uint32_t sp = cpu_state->sp;
-        stw_phys((target_phys_addr_t)(sp * 2),       (uint16_t)(cpu_state->pc & 0xFFFF));
-        stw_phys((target_phys_addr_t)((sp + 1) * 2), (uint16_t)((cpu_state->pc >> 16) & 0x3F));
-        cpu_state->sp = sp + 2;
-        cpu_state->rpc = cpu_state->pc;  /* ISR returns via LRETR -> RPC */
-
-        uint32_t lo = lduw_phys((target_phys_addr_t)vec_addr);
-        uint32_t hi = lduw_phys((target_phys_addr_t)(vec_addr + 2));
-        cpu_state->pc = (lo | (hi << 16)) * 2;
-
-        tlib_acknowledge_interrupt(vector - 1);  /* GPIO number = exception_index - 1 (INT1 = index 2 = GPIO 1) */
-    } else {
-        /* Reset */
-        cpu_state->pc = 0x3FFFC0u * 2;
+int process_interrupt(int interrupt_request, CPUState *env)
+{
+    if(tlib_is_in_debug_mode()) {
+        return 0;
     }
+    if(interrupt_request & CPU_INTERRUPT_RESET) {
+        cpu_reset(env);
+        return 1;
+    }
+    if(interrupt_request & CPU_INTERRUPT_HARD) {
+        c28_state *s = &env->c28;
+        s->pc = c2000_word_pc(env->pc);
+        int taken = 0;
+        if(env->nmi_pending) {
+            env->nmi_pending = 0;
+            taken = c28_take_nmi(s, &c2000_bus);
+        } else if(c28_interruptible(s)) {
+            taken = c28_interrupt(s, &c2000_bus);
+        }
+        if(env->idle && (taken || (s->ifr & s->ier))) {
+            /* IDLE ends on an enabled interrupt even with INTM set */
+            env->idle = 0;
+            env->wfi = 0;
+            s->st1 &= ~C28_ST1_IDLESTAT;
+            tlib_c2000_wake();
+        }
+        if(taken) {
+            env->pc = c2000_bus_pc(s->pc);
+            env->wfi = 0;
+        }
+        c2000_update_irq(env);
+        return taken;
+    }
+    return 0;
 }

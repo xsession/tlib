@@ -1,22 +1,23 @@
 #pragma once
 
 /*
- * TMS320C28x (C2000) architecture callbacks.
+ * C2000 callbacks into C#.
  *
- * Copyright (c) Antmicro
+ * Copyright (c) Antmicro, (c) 2026 embeddyn contributors
  * This file is licensed under the MIT License.
  */
 
 #include <stdint.h>
 
-/* Find the highest-priority pending interrupt; returns vector number or 0. */
-int32_t tlib_find_best_interrupt(void);
-
-/* Acknowledge (clear) an interrupt after CPU acceptance. */
-void tlib_acknowledge_interrupt(int32_t number);
-
-/* Called when the CPU executes an IDLE instruction. */
+/* IDLE executed: the CPU waits for an enabled interrupt (the low-power mode is LPMCR0's). */
 void tlib_on_cpu_halted(void);
-
-/* Called on power-down. */
 void tlib_on_cpu_power_down(void);
+/* The CPU left IDLE. */
+void tlib_c2000_wake(void);
+/* Interrupt acknowledge: vector address for vector `vec` (1..14 INT1..INT14, 18 NMI, 19
+ * ILLEGAL, ...), from the PIE when enabled; < 0: use the CPU vector table in memory. */
+int32_t tlib_c2000_vector(int32_t vec);
+/* ESTOP0 (0) / ESTOP1 (1): emulation stop (a no-op without a debugger). */
+void tlib_c2000_estop(int32_t which);
+/* RESET instruction (not used on the F2806x). */
+void tlib_c2000_reset_request(void);

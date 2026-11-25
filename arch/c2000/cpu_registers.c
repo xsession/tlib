@@ -1,59 +1,97 @@
 /*
- * TMS320C28x (C2000) register access implementation.
+ * C2000 register access for C#.
  *
- * AH/AL are the upper/lower halves of ACC; PH/PL of P; T of XT.
- * AR0-AR7 are the lower 16 bits of XAR0-XAR7.
- * These "split" views provide a 32-bit pointer into a separate scratch buffer
- * that is synced on read.  For simplicity we compute them lazily.
- *
- * Copyright (c) Antmicro
+ * Copyright (c) Antmicro, (c) 2026 embeddyn contributors
  * This file is licensed under the MIT License.
  */
 #include <stdint.h>
+
 #include "cpu.h"
 #include "cpu_registers.h"
+#include "unwind.h"
 
-/* Scratch storage for split-view registers that map to half-words of 32-bit regs */
-static uint32_t scratch_ah, scratch_al;
-static uint32_t scratch_ph, scratch_pl;
-static uint32_t scratch_t;
-static uint32_t scratch_ar[8];
-
-static void sync_split_regs(void)
+static uint32_t *reg_ptr32(int reg)
 {
-    scratch_ah = (cpu->acc >> 16) & 0xFFFF;
-    scratch_al =  cpu->acc        & 0xFFFF;
-    scratch_ph = (cpu->p   >> 16) & 0xFFFF;
-    scratch_pl =  cpu->p          & 0xFFFF;
-    scratch_t  = (cpu->xt  >> 16) & 0xFFFF;
-    for(int i = 0; i < 8; i++) {
-        scratch_ar[i] = cpu->xar[i] & 0xFFFF;
-    }
-}
-
-uint32_t *get_reg_pointer_32(int reg)
-{
+    c28_state *s = &cpu->c28;
     switch(reg) {
-        case ACC:  return &(cpu->acc);
-        case AH:   sync_split_regs(); return &scratch_ah;
-        case AL:   sync_split_regs(); return &scratch_al;
-        case P:    return &(cpu->p);
-        case PH:   sync_split_regs(); return &scratch_ph;
-        case PL:   sync_split_regs(); return &scratch_pl;
-        case XT:   return &(cpu->xt);
-        case T:    sync_split_regs(); return &scratch_t;
-        case XAR0 ... XAR7: return &(cpu->xar[reg - XAR0]);
-        case AR0  ... AR7:  sync_split_regs(); return &scratch_ar[reg - AR0];
-        case SP:   return &(cpu->sp);
-        case PC:   return &(cpu->pc);
-        case RPC:  return &(cpu->rpc);
-        case ST0:  return &(cpu->st0);
-        case ST1:  return &(cpu->st1);
-        case IFR:  return &(cpu->ifr);
-        case IER:  return &(cpu->ier);
-        case DP:   return &(cpu->dp);
-        default:   return NULL;
+    case XAR0 ... XAR7: return &s->xar[reg - XAR0];
+    case ACC: return &s->acc;
+    case P: return &s->p;
+    case XT: return &s->xt;
+    case RPC: return &s->rpc;
+    case R0H ... R0H + 7: return &s->rh[reg - R0H];
+    case STF: return &s->stf;
+    case RB: return &s->rb;
+    case VR0 ... VR0 + 8: return &s->vr[reg - VR0];
+    case VSTATUS: return &s->vstatus;
+    case VCRC: return &s->vcrc;
+    case VT0: return &s->vt[0];
+    case VT1: return &s->vt[1];
+    default: return NULL;
     }
 }
 
-CPU_REGISTER_ACCESSOR(32)
+static uint16_t *reg_ptr16(int reg)
+{
+    c28_state *s = &cpu->c28;
+    switch(reg) {
+    case SP: return &s->sp;
+    case DP: return &s->dp;
+    case ST0: return &s->st0;
+    case ST1: return &s->st1;
+    case IER: return &s->ier;
+    case IFR: return &s->ifr;
+    case DBGIER: return &s->dbgier;
+    default: return NULL;
+    }
+}
+
+uint32_t tlib_get_register_value_32(int reg)
+{
+    if(reg == PC) {
+        return cpu->pc;
+    }
+    if(reg == WPC) {
+        return c2000_word_pc(cpu->pc);
+    }
+    uint32_t *p32 = reg_ptr32(reg);
+    if(p32) {
+        return *p32;
+    }
+    uint16_t *p16 = reg_ptr16(reg);
+    if(p16) {
+        return *p16;
+    }
+    tlib_abortf("Read from undefined CPU register number %d detected", reg);
+    return 0;
+}
+EXC_INT_1(uint32_t, tlib_get_register_value_32, int, reg)
+
+void tlib_set_register_value_32(int reg, uint32_t value)
+{
+    if(reg == PC) {
+        cpu->pc = value & ~1u;
+        cpu->c28.pc = c2000_word_pc(cpu->pc);
+        return;
+    }
+    if(reg == WPC) {
+        cpu->c28.pc = value & 0x3FFFFF;
+        cpu->pc = c2000_bus_pc(value);
+        return;
+    }
+    uint32_t *p32 = reg_ptr32(reg);
+    if(p32) {
+        *p32 = value;
+        return;
+    }
+    uint16_t *p16 = reg_ptr16(reg);
+    if(p16) {
+        *p16 = (uint16_t)value;
+        if(reg == IFR || reg == IER || reg == ST1) {
+            c2000_update_irq(cpu);
+        }
+        return;
+    }
+    tlib_abortf("Write to undefined CPU register number %d detected", reg);
+}
+EXC_VOID_2(tlib_set_register_value_32, int, reg, uint32_t, value)

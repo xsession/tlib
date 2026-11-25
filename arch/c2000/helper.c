@@ -1,7 +1,7 @@
 /*
- * TMS320C28x (C2000) CPU helpers: reset and init.
+ * C2000 CPU: reset, init, MMU stubs.
  *
- * Copyright (c) Antmicro
+ * Copyright (c) Antmicro, (c) 2026 embeddyn contributors
  * This file is licensed under the MIT License.
  */
 #include <string.h>
@@ -9,45 +9,49 @@
 #include "infrastructure.h"
 #include "arch_callbacks.h"
 
+static uint8_t has_fpu = 1, has_vcu = 1;
+
+void c2000_reset_core(CPUState *env)
+{
+    env->c28.has_fpu = has_fpu;
+    env->c28.has_vcu = has_vcu;
+    c28_reset(&env->c28);
+    env->pc = c2000_bus_pc(env->c28.pc);
+    env->nmi_pending = 0;
+    env->idle = 0;
+}
+
 void cpu_reset(CPUState *env)
 {
-    env->acc    = 0;
-    env->p      = 0;
-    env->xt     = 0;
-    memset(env->xar, 0, sizeof(env->xar));
-    env->sp     = 0x0400;  /* default stack at low data RAM */
-    env->pc     = 0x3FFFC0 * 2;  /* reset vector (byte address) */
-    env->rpc    = 0;
-    env->st0    = 0x0000;
-    env->st1    = 0x0B00;  /* VMAP=1, M0M1MAP=1 default */
-    env->ifr    = 0;
-    env->ier    = 0;
-    env->dp     = 0;
-    env->wfi    = 0;
+    c2000_reset_core(env);
+    env->wfi = 0;
 }
 
 int cpu_init(const char *cpu_model)
 {
-    (void)cpu_model;
+    /* TMS320F2806x: C28x + FPU32 + VCU-I. Other models can switch the extensions off:
+     * "c28x" (fixed point only), "c28x-fpu" (no VCU). */
+    if(cpu_model && !strcmp(cpu_model, "c28x")) {
+        has_fpu = 0;
+        has_vcu = 0;
+    } else if(cpu_model && !strcmp(cpu_model, "c28x-fpu")) {
+        has_vcu = 0;
+    }
+    c28_decoder_init();
     cpu_reset(cpu);
     return 0;
 }
 
 void tlib_arch_dispose(void)
 {
-    /* Nothing to free. */
 }
 
-int cpu_handle_mmu_fault(CPUState *env, target_ulong address,
-                         int access_type, int mmu_idx,
-                         int access_width, int no_page_fault,
-                         target_phys_addr_t *paddr)
+int cpu_handle_mmu_fault(CPUState *env, target_ulong address, int access_type, int mmu_idx, int access_width,
+                         int no_page_fault, target_phys_addr_t *paddr)
 {
     *paddr = address;
-    int prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
-    tlb_set_page(env, address & TARGET_PAGE_MASK,
-                 address & TARGET_PAGE_MASK,
-                 prot, mmu_idx, TARGET_PAGE_SIZE);
+    tlb_set_page(env, address & TARGET_PAGE_MASK, address & TARGET_PAGE_MASK, PAGE_READ | PAGE_WRITE | PAGE_EXEC, mmu_idx,
+                 TARGET_PAGE_SIZE);
     return 0;
 }
 
