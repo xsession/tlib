@@ -15,6 +15,7 @@ typedef struct {
     int skip;               /* skip the following instruction */
     int jumped;             /* pc changed by a branch/call/return */
     uint32_t cycles;
+    int unpaged;    /* stack access: no EDS paging (dsPIC33E) */
 } ctx_t;
 
 #define SR(c) ((c)->s->sr)
@@ -47,9 +48,23 @@ static int64_t acc_set_part(int64_t acc, int part, uint16_t v)
 int dspic30_core_read16(dspic30_state *s, uint32_t addr, uint16_t *v)
 {
     addr &= 0xFFFE;
-    if(addr == 0x0080) { *v = s->intcon1 & s->intcon1_mask; return 1; }
+    if(addr == s->intcon1_addr) { *v = s->intcon1 & s->intcon1_mask; return 1; }
+    if(s->family33e) {
+        switch(addr) {
+        case 0x32: *v = s->dsrpag & 0x3FF; return 1;
+        case 0x34: *v = s->dswpag & 0x1FF; return 1;
+        case 0x54: *v = s->tblpag & 0xFF; return 1;
+        case 0x58: *v = s->mstrpr; return 1;
+        }
+        if(addr >= 0x0054) {
+            if(addr < 0x0060u) { *v = 0; return 1; }
+            return 0;
+        }
+    }
     if(addr >= 0x0054) {
-        if(addr < 0x0080) { *v = 0; return 1; }   /* unimplemented core SFR space */
+        /* unimplemented core SFR space: up to INTCON1 on the dsPIC30F; the dsPIC33F has peripheral
+           SFRs (CNEN1/2, CNPU1/2) from 0x0060 */
+        if(addr < (s->family33f ? 0x0060u : 0x0080u)) { *v = 0; return 1; }
         return 0;
     }
     if(addr < 0x20) { *v = s->w[addr >> 1]; return 1; }
@@ -61,8 +76,8 @@ int dspic30_core_read16(dspic30_state *s, uint32_t addr, uint16_t *v)
     case 0x30: *v = (uint16_t)((s->pc >> 16) & 0x7F); break;
     case 0x32: *v = s->tblpag & 0xFF; break;
     case 0x34: *v = s->psvpag & 0xFF; break;
-    case 0x36: *v = s->rcount & 0x3FFF; break;
-    case 0x38: *v = s->dcount & 0x3FFF; break;
+    case 0x36: *v = s->rcount & (s->family33e ? 0x7FFF : 0x3FFF); break;
+    case 0x38: *v = s->dcount & (s->family33e ? 0xFFFF : 0x3FFF); break;
     case 0x3A: *v = (uint16_t)s->dostart; break;
     case 0x3C: *v = (uint16_t)((s->dostart >> 16) & 0x7F); break;
     case 0x3E: *v = (uint16_t)s->doend; break;
@@ -76,7 +91,6 @@ int dspic30_core_read16(dspic30_state *s, uint32_t addr, uint16_t *v)
     case 0x4E: *v = s->ymodend; break;
     case 0x50: *v = s->xbrev; break;
     case 0x52: *v = s->disicnt & 0x3FFF; break;
-    case 0x80: *v = s->intcon1 & s->intcon1_mask; break;
     default: *v = 0; break;
     }
     return 1;
@@ -85,9 +99,20 @@ int dspic30_core_read16(dspic30_state *s, uint32_t addr, uint16_t *v)
 int dspic30_core_write16(dspic30_state *s, uint32_t addr, uint16_t v)
 {
     addr &= 0xFFFE;
-    if(addr == 0x0080) { s->intcon1 = v & s->intcon1_mask; return 1; }
+    if(addr == s->intcon1_addr) { s->intcon1 = v & s->intcon1_mask; return 1; }
+    if(s->family33e) {
+        switch(addr) {
+        case 0x32: s->dsrpag = v & 0x3FF; return 1;
+        case 0x34: s->dswpag = v & 0x1FF; return 1;
+        case 0x54: s->tblpag = v & 0xFF; return 1;
+        case 0x58: s->mstrpr = v; return 1;
+        }
+        if(addr >= 0x0054) {
+            return addr < 0x0060u;
+        }
+    }
     if(addr >= 0x0054) {
-        return addr < 0x0080;                     /* writes to the gap are ignored */
+        return addr < (s->family33f ? 0x0060u : 0x0080u);     /* writes to the gap are ignored */
     }
     if(addr < 0x20) { s->w[addr >> 1] = v; return 1; }
     switch(addr) {
@@ -97,8 +122,8 @@ int dspic30_core_write16(dspic30_state *s, uint32_t addr, uint16_t v)
     case 0x2E: case 0x30: break;                  /* PCL/PCH are read-only */
     case 0x32: s->tblpag = v & 0xFF; break;
     case 0x34: s->psvpag = v & 0xFF; break;
-    case 0x36: s->rcount = v & 0x3FFF; break;
-    case 0x38: s->dcount = v & 0x3FFF; break;
+    case 0x36: s->rcount = v & (s->family33e ? 0x7FFF : 0x3FFF); break;
+    case 0x38: s->dcount = v & (s->family33e ? 0xFFFF : 0x3FFF); break;
     case 0x3A: s->dostart = (s->dostart & 0x7F0000u) | (v & 0xFFFE); break;
     case 0x3C: s->dostart = (s->dostart & 0xFFFFu) | ((uint32_t)(v & 0x7F) << 16); break;
     case 0x3E: s->doend = (s->doend & 0x7F0000u) | (v & 0xFFFE); break;
@@ -106,6 +131,14 @@ int dspic30_core_write16(dspic30_state *s, uint32_t addr, uint16_t v)
     case 0x42: {
         /* RA, DA, OA, OB, OAB are read-only; SA/SB can be cleared but not set, and clearing
          * SAB clears both; OAB/SAB follow OA|OB and SA|SB. */
+        if(s->family33e) {
+            /* dsPIC33E: the DSP overflow and saturation bits are writable (context switches) */
+            uint16_t nv = (uint16_t)((v & ~(D30_SR_RA | D30_SR_DA | D30_SR_OAB | D30_SR_SAB)) | (s->sr & (D30_SR_RA | D30_SR_DA)));
+            if(nv & (D30_SR_OA | D30_SR_OB)) nv |= D30_SR_OAB;
+            if(nv & (D30_SR_SA | D30_SR_SB)) nv |= D30_SR_SAB;
+            s->sr = nv;
+            break;
+        }
         const uint16_t ro = D30_SR_RA | D30_SR_DA | D30_SR_OA | D30_SR_OB | D30_SR_OAB;
         uint16_t sat = (uint16_t)(s->sr & v & (D30_SR_SA | D30_SR_SB));
         if(!(v & D30_SR_SAB)) sat = 0;
@@ -114,7 +147,14 @@ int dspic30_core_write16(dspic30_state *s, uint32_t addr, uint16_t v)
         s->sr = nv;
         break;
     }
-    case 0x44: s->corcon = (uint16_t)((v & 0x1FF7) | (s->corcon & D30_CORCON_IPL3) | (v & D30_CORCON_IPL3)); break;
+    case 0x44:
+        if(s->family33e) {
+            /* VAR, US<1:0>, EDT, DL, SATA/SATB/SATDW, ACCSAT, IPL3, RND, IF; SFA (bit 2) is read-only */
+            s->corcon = (uint16_t)((v & 0xBFFB) | (s->corcon & 0x0004));
+        } else {
+            s->corcon = (uint16_t)((v & 0x1FF7) | (s->corcon & D30_CORCON_IPL3) | (v & D30_CORCON_IPL3));
+        }
+        break;
     case 0x46: s->modcon = v; break;
     case 0x48: s->xmodsrt = v & 0xFFFE; break;
     case 0x4A: s->xmodend = v | 1; break;
@@ -122,7 +162,6 @@ int dspic30_core_write16(dspic30_state *s, uint32_t addr, uint16_t v)
     case 0x4E: s->ymodend = v | 1; break;
     case 0x50: s->xbrev = v; break;
     case 0x52: s->disicnt = v & 0x3FFF; break;
-    case 0x80: s->intcon1 = v & s->intcon1_mask; break;
     default: break;
     }
     return 1;
@@ -145,11 +184,26 @@ static void trap(ctx_t *c, int n)
 
 static int psv_hit(ctx_t *c, uint32_t addr)
 {
+    if(c->s->family33e) {
+        /* dsPIC33E: an address with bit 15 set uses DSRPAG; pages 0x200-0x3FF read program space */
+        return (addr & 0x8000) && c->s->dsrpag >= 0x200 && !c->unpaged;
+    }
     return (addr & 0x8000) && (c->s->corcon & D30_CORCON_PSV);
+}
+
+/* dsPIC33E extended data space: EA 0x8000-0xFFFF with page p (1..0x1FF) is EDS address
+ * (p << 15) | EA<14:0>, so page 1 is the plain upper 32 KB. Stack accesses are not paged. */
+static uint32_t eds(ctx_t *c, uint32_t addr, int write)
+{
+    if(!c->s->family33e || !(addr & 0x8000) || c->unpaged) return addr;
+    uint32_t page = write ? (c->s->dswpag & 0x1FF) : (c->s->dsrpag & 0x1FF);
+    if(page <= 1) return addr;
+    return (page << 15) | (addr & 0x7FFF);
 }
 
 static uint32_t psv_paddr(ctx_t *c, uint32_t addr)
 {
+    if(c->s->family33e) return ((uint32_t)(c->s->dsrpag & 0x1FF) << 15) | (addr & 0x7FFE);
     return ((uint32_t)(c->s->psvpag & 0xFF) << 15) | (addr & 0x7FFE);
 }
 
@@ -160,7 +214,7 @@ static uint16_t rd16(ctx_t *c, uint32_t addr)
     if(addr & 1) { trap(c, D30_TRAP_ADDR); return 0; }
     if(dspic30_core_read16(c->s, addr, &v)) return v;
     if(psv_hit(c, addr)) return (uint16_t)c->b->prog_rd(c->b->ctx, psv_paddr(c, addr));
-    return c->b->rd16(c->b->ctx, addr);
+    return c->b->rd16(c->b->ctx, eds(c, addr, 0));
 }
 
 static uint8_t rd8(ctx_t *c, uint32_t addr)
@@ -172,7 +226,7 @@ static uint8_t rd8(ctx_t *c, uint32_t addr)
         v = (uint16_t)c->b->prog_rd(c->b->ctx, psv_paddr(c, addr));
         return (uint8_t)((addr & 1) ? v >> 8 : v);
     }
-    return c->b->rd8(c->b->ctx, addr);
+    return c->b->rd8(c->b->ctx, eds(c, addr, 0));
 }
 
 static void wr16(ctx_t *c, uint32_t addr, uint16_t v)
@@ -180,8 +234,8 @@ static void wr16(ctx_t *c, uint32_t addr, uint16_t v)
     addr &= 0xFFFF;
     if(addr & 1) { trap(c, D30_TRAP_ADDR); return; }
     if(dspic30_core_write16(c->s, addr, v)) return;
-    if(psv_hit(c, addr)) return;                  /* program space is read-only through PSV */
-    c->b->wr16(c->b->ctx, addr, v);
+    if(psv_hit(c, addr) && !c->s->family33e) return;  /* program space is read-only through PSV */
+    c->b->wr16(c->b->ctx, eds(c, addr, 1), v);
 }
 
 static void wr8(ctx_t *c, uint32_t addr, uint8_t v)
@@ -193,8 +247,8 @@ static void wr8(ctx_t *c, uint32_t addr, uint8_t v)
         dspic30_core_write16(c->s, addr & ~1u, nv);
         return;
     }
-    if(psv_hit(c, addr)) return;
-    c->b->wr8(c->b->ctx, addr, v);
+    if(psv_hit(c, addr) && !c->s->family33e) return;
+    c->b->wr8(c->b->ctx, eds(c, addr, 1), v);
 }
 
 static uint32_t rd(ctx_t *c, uint32_t addr, int byte) { return byte ? rd8(c, addr) : rd16(c, addr); }
@@ -207,7 +261,9 @@ static void wr(ctx_t *c, uint32_t addr, uint32_t v, int byte)
 static void push16(ctx_t *c, uint16_t v)
 {
     uint16_t sp = c->s->w[15];
+    c->unpaged = 1;
     wr16(c, sp, v);
+    c->unpaged = 0;
     c->s->w[15] = (uint16_t)(sp + 2);
     if(c->s->splim && c->s->w[15] > c->s->splim) trap(c, D30_TRAP_STACK);
 }
@@ -215,8 +271,11 @@ static void push16(ctx_t *c, uint16_t v)
 static uint16_t pop16(ctx_t *c)
 {
     c->s->w[15] = (uint16_t)(c->s->w[15] - 2);
-    if(c->s->w[15] < 0x0800) trap(c, D30_TRAP_STACK);
-    return rd16(c, c->s->w[15]);
+    if(c->s->w[15] < c->s->stack_base) trap(c, D30_TRAP_STACK);
+    c->unpaged = 1;
+    uint16_t v = rd16(c, c->s->w[15]);
+    c->unpaged = 0;
+    return v;
 }
 
 /* ------------------------------------------------------------------ */
@@ -434,13 +493,20 @@ static uint32_t shift1(ctx_t *c, int kind, uint32_t a, int byte)
  * loop is restored from the shadows (nesting) or DA is cleared (as sim30 and the hardware). */
 static void do_last_iteration(dspic30_state *s)
 {
-    if(s->do_level) {
+    if(s->do_level && s->family33e) {
+        int l = --s->do_level;
+        s->dcount = s->dcount_stk[l];
+        s->dostart = s->dostart_stk[l];
+        s->doend = s->doend_stk[l];
+        s->corcon = (uint16_t)((s->corcon & ~D30_CORCON_DL) | ((uint16_t)(l + 1) << 8));
+    } else if(s->do_level) {
         s->dcount = s->dcount_sh;
         s->dostart = s->dostart_sh;
         s->doend = s->doend_sh;
         s->do_level = 0;
     } else {
         s->sr &= (uint16_t)~D30_SR_DA;
+        if(s->family33e) s->corcon &= (uint16_t)~D30_CORCON_DL;
     }
 }
 
@@ -448,12 +514,22 @@ static void do_start(ctx_t *c, uint16_t count, uint32_t end)
 {
     dspic30_state *s = c->s;
     if(s->sr & D30_SR_DA) {                       /* nest: save the outer loop */
-        s->dcount_sh = s->dcount;
-        s->dostart_sh = s->dostart;
-        s->doend_sh = s->doend;
-        s->do_level = 1;
+        if(s->family33e) {
+            /* dsPIC33E: 4-level DO stack (3 saved outer loops) */
+            int l = s->do_level < 3 ? s->do_level : 2;
+            s->dcount_stk[l] = s->dcount;
+            s->dostart_stk[l] = s->dostart;
+            s->doend_stk[l] = s->doend;
+            s->do_level = (uint8_t)(l + 1);
+        } else {
+            s->dcount_sh = s->dcount;
+            s->dostart_sh = s->dostart;
+            s->doend_sh = s->doend;
+            s->do_level = 1;
+        }
     }
-    s->dcount = count & 0x3FFF;
+    if(s->family33e) s->corcon = (uint16_t)((s->corcon & ~D30_CORCON_DL) | ((uint16_t)(s->do_level + 1) << 8));
+    s->dcount = count & (s->family33e ? 0x7FFF : 0x3FFF);
     s->dostart = (s->pc + 4) & 0x7FFFFEu;
     s->doend = end & 0x7FFFFEu;
     s->sr |= D30_SR_DA;
@@ -568,7 +644,8 @@ static void op_bits_f(ctx_t *c, uint32_t insn)
 static void op_mul(ctx_t *c, uint32_t insn)
 {
     uint32_t wb = c->s->w[F(14, 11)];
-    int d = F(10, 7) & ~1;
+    int dfield = F(10, 7);
+    int d = dfield & ~1;
     int su = F(16, 15);   /* 0 UU, 1 US, 2 SU, 3 SS  (B8:0 UU, B8:1 US, B9:0 SU, B9:1 SS) */
     uint32_t ws;
     int lit = F(6, 5) == 3;
@@ -577,6 +654,18 @@ static void op_mul(ctx_t *c, uint32_t insn)
     int64_t a = (su & 2) ? (int16_t)wb : (int64_t)(uint16_t)wb;
     int64_t b = (su & 1) && !lit ? (int16_t)ws : (int64_t)(uint16_t)ws;
     uint32_t r = (uint32_t)(a * b);
+    if(c->s->family33e && dfield >= 14) {
+        /* MUL.xx Wb, Ws, Acc (DS70157): the 32-bit product (sign per operand types, CORCON.US has
+         * no effect), shifted left as a fractional product unless CORCON.IF, sign-extended to 40 bits */
+        int64_t p = a * b;
+        if(!(c->s->corcon & D30_CORCON_IF)) p *= 2;
+        c->s->acc[dfield & 1] = p;                /* status bits are not affected */
+        return;
+    }
+    if(c->s->family33e && (dfield & 1)) {
+        c->s->w[d] = (uint16_t)r;                 /* MULW: 16-bit result in W(d) */
+        return;
+    }
     c->s->w[d] = (uint16_t)r;
     c->s->w[d + 1] = (uint16_t)(r >> 16);
 }
@@ -765,7 +854,8 @@ static void op_compare(ctx_t *c, uint32_t insn)
     } else if(op == 0xE1) {                                           /* CP / CPB Wb, Ws|#lit5 */
         int byte = F(10, 10), borrow = F(15, 15);
         uint32_t a = c->s->w[F(14, 11)];
-        uint32_t b = (F(6, 5) == 3) ? F(4, 0) : opnd_rd(c, ea(c, F(6, 4), F(3, 0), byte, 0), byte);
+        uint32_t lit = c->s->family33e ? ((F(9, 7) << 5) | F(4, 0)) : F(4, 0);    /* dsPIC33E: lit8 */
+        uint32_t b = (F(6, 5) == 3) ? lit : opnd_rd(c, ea(c, F(6, 4), F(3, 0), byte, 0), byte);
         alu_sub(c, a, b, borrow ? carry(c) : 1, byte, borrow);
     } else if(op == 0xE2) {                                           /* CP0 f */
         int byte = F(14, 14);
@@ -787,6 +877,16 @@ static void op_compare_skip(ctx_t *c, uint32_t insn)
     int take;
     if(op == 0xE6) take = F(15, 15) ? (sa < sb) : (sa > sb);           /* CPSLT : CPSGT */
     else take = F(15, 15) ? (a == b) : (a != b);                        /* CPSEQ : CPSNE */
+    int n = (int)F(9, 4);
+    if(c->s->family33e && n > 1) {
+        /* dsPIC33E CPBxx: branch by the signed 6-bit word offset (0 and 1 are the CPSxx skips) */
+        if(take) {
+            int off = n >= 32 ? n - 64 : n;
+            jump(c, c->s->pc + 2 + 2 * (uint32_t)(int32_t)off);
+            c->cycles = 5;
+        }
+        return;
+    }
     if(take) c->skip = 1;
 }
 
@@ -1071,6 +1171,8 @@ void dspic30_reset(dspic30_state *s)
     s->corcon = D30_CORCON_SATDW;                 /* reset value 0x0020 */
     s->intcon1_mask = 0x871E;                     /* dsPIC30F; the glue sets the 33F values */
     s->aivt_base = 0x84;
+    s->intcon1_addr = 0x0080;
+    s->stack_base = 0x0800;
     s->ydata_start = 0x1000;
     s->ydata_end = 0x17FF;
     s->doend = 0;
@@ -1095,7 +1197,7 @@ static void vector_to(ctx_t *c, uint32_t vector_addr, int priority)
 
 void dspic30_take_interrupt(dspic30_state *s, const dspic30_bus *bus, int irq, int priority)
 {
-    ctx_t c = { s, bus, 0, 0, 0, 0, 0 };
+    ctx_t c = { s, bus, 0, 0, 0, 0, 0, 0 };
     uint32_t base = s->altivt ? s->aivt_base : 0x04u;
     vector_to(&c, base + 2u * (uint32_t)(8 + irq), priority);
 }
@@ -1112,7 +1214,7 @@ int dspic30_service_traps(dspic30_state *s, const dspic30_bus *bus)
         return 0;
     }
     s->pending_traps &= ~(1u << best);
-    ctx_t c = { s, bus, 0, 0, 0, 0, 0 };
+    ctx_t c = { s, bus, 0, 0, 0, 0, 0, 0 };
     uint32_t base = s->altivt ? s->aivt_base : 0x04u;
     vector_to(&c, base + 2u * (uint32_t)best, prio[best]);
     return 1;
@@ -1120,7 +1222,7 @@ int dspic30_service_traps(dspic30_state *s, const dspic30_bus *bus)
 
 uint32_t dspic30_step(dspic30_state *s, const dspic30_bus *bus)
 {
-    ctx_t cx = { s, bus, 0, 0, 0, 0, 1 };
+    ctx_t cx = { s, bus, 0, 0, 0, 0, 1, 0 };
     ctx_t *c = &cx;
     uint32_t pc = s->pc;
     uint32_t insn = bus->prog_rd(bus->ctx, pc) & 0xFFFFFF;
@@ -1136,6 +1238,23 @@ uint32_t dspic30_step(dspic30_state *s, const dspic30_bus *bus)
     case 0x00: break;                                                 /* NOP */
     case 0x01: {                                                      /* CALL/RCALL/GOTO/BRA Wn */
         uint16_t wn = s->w[F(3, 0)];
+        if(s->family33e) {
+            /* dsPIC33E: bits 10:9 select CALL/RCALL/GOTO/BRA; bit 15: CALL.L/GOTO.L, PC<22:16> in W(www) */
+            if(F(15, 15)) {
+                uint32_t target = ((uint32_t)(s->w[F(14, 11)] & 0x7F) << 16) | wn;
+                if(F(10, 9) == 0) call_to(c, pc + 2, target); else jump(c, target);
+                c->cycles = 4;
+                break;
+            }
+            switch(F(10, 9)) {
+            case 0: call_to(c, pc + 2, wn); break;
+            case 1: call_to(c, pc + 2, pc + 2 + 2 * (uint32_t)(int32_t)(int16_t)wn); break;
+            case 2: jump(c, wn); break;
+            default: jump(c, pc + 2 + 2 * (uint32_t)(int32_t)(int16_t)wn); break;
+            }
+            c->cycles = 4;
+            break;
+        }
         switch(F(14, 13)) {
         case 0: call_to(c, pc + 2, wn); break;
         case 1: call_to(c, pc + 2, pc + 2 + 2 * (uint32_t)(int32_t)(int16_t)wn); break;
@@ -1176,13 +1295,14 @@ uint32_t dspic30_step(dspic30_state *s, const dspic30_bus *bus)
         break;
     case 0x08: {                                                      /* DO #lit14 / DO Wn */
         uint32_t w2 = bus->prog_rd(bus->ctx, pc + 2) & 0xFFFF;
-        uint16_t count = F(15, 15) ? s->w[F(3, 0)] : (uint16_t)F(13, 0);
+        uint16_t count = F(15, 15) ? s->w[F(3, 0)] : (uint16_t)(s->family33e ? F(14, 0) : F(13, 0));
         do_start(c, count, pc + 4 + 2 * (uint32_t)(int32_t)(int16_t)w2);
         c->cycles = 2;
         break;
     }
     case 0x09:                                                        /* REPEAT */
-        s->rcount = F(15, 15) ? (s->w[F(3, 0)] & 0x3FFF) : (uint16_t)F(13, 0);
+        if(s->family33e) s->rcount = F(15, 15) ? (s->w[F(3, 0)] & 0x7FFF) : (uint16_t)F(14, 0);
+        else s->rcount = F(15, 15) ? (s->w[F(3, 0)] & 0x3FFF) : (uint16_t)F(13, 0);
         s->sr |= D30_SR_RA;
         s->div_done = 0;
         break;
@@ -1393,6 +1513,20 @@ uint32_t dspic30_step(dspic30_state *s, const dspic30_bus *bus)
             memcpy(s->shadow_w, s->w, sizeof(s->shadow_w));
             s->shadow_sr = s->sr & 0x10F;
             break;
+        case 1:                                                       /* BOOTSWP (no dual partition) */
+            if(!s->family33e) goto undefined;
+            break;
+        case 6: {                                                     /* MOVPAG #lit10 / Wn, page */
+            if(!s->family33e) goto undefined;
+            uint16_t v = F(12, 12) ? s->w[F(3, 0)] : (uint16_t)F(9, 0);
+            switch(F(11, 10)) {
+            case 0: s->dsrpag = v & 0x3FF; break;
+            case 1: s->dswpag = v & 0x1FF; break;
+            case 2: s->tblpag = v & 0xFF; break;
+            default: goto undefined;
+            }
+            break;
+        }
         default: goto undefined;
         }
         break;

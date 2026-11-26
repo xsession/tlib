@@ -11,7 +11,7 @@
 
 /* Y data space per device (MAC-class prefetches). */
 static uint16_t ydata_start = 0x1000, ydata_end = 0x17FF;
-static uint8_t family33f;
+static uint8_t family33f, family33e;
 
 void dspic_reset_core(CPUState *env)
 {
@@ -22,6 +22,15 @@ void dspic_reset_core(CPUState *env)
         env->d30.family33f = 1;
         env->d30.intcon1_mask = 0xFFFE;       /* all trap enables and cause bits */
         env->d30.aivt_base = 0x104;
+    }
+    if(family33e) {
+        /* dsPIC33E: SFRs to 0x0FFF, RAM from 0x1000, INTCON1 at 0x08C0, DSRPAG/DSWPAG reset to page 1 */
+        env->d30.family33e = 1;
+        env->d30.intcon1_addr = 0x08C0;
+        env->d30.stack_base = 0x1000;
+        env->d30.w[15] = 0x1000;
+        env->d30.dsrpag = 0x001;
+        env->d30.dswpag = 0x001;
     }
     env->pc = dspic_bus_pc(0);
     env->pending_irq = -1;
@@ -44,7 +53,19 @@ int cpu_init(const char *cpu_model)
         ydata_end = 0x27FF;
     }
     /* dsPIC33FJ128MC802/GP802/GM802 (16 KB RAM): Y RAM 0x2800-0x47FF, the 2 KB DMA RAM at its top */
-    if(cpu_model && strstr(cpu_model, "33fj128")) {
+    /* dsPIC33E: 33ep512gp806 (52 KB RAM: X 0x1000-0x8FFF, Y 0x9000-0xDFFF incl. the DPSRAM),
+     * 33ep128gm604 (16 KB: X 0x1000-0x2FFF, Y 0x3000-0x4FFF) */
+    if(cpu_model && (strstr(cpu_model, "33ep") || strstr(cpu_model, "33ev"))) {
+        family33f = 1;
+        family33e = 1;
+        if(strstr(cpu_model, "512")) {
+            ydata_start = 0x9000;
+            ydata_end = 0xDFFF;
+        } else {
+            ydata_start = 0x3000;
+            ydata_end = 0x4FFF;
+        }
+    } else if(cpu_model && strstr(cpu_model, "33fj128")) {
         family33f = 1;
         ydata_start = 0x2800;
         ydata_end = 0x47FF;

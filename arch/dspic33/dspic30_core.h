@@ -120,6 +120,15 @@ typedef struct dspic30_state {
     /* family: dsPIC30F (0) or dsPIC33F (1): INTCON1 bits, math-error causes, DMA trap,
      * alternate vector table base (0x84 / 0x104). Set by the glue from the CPU type. */
     uint8_t  family33f;
+    /* dsPIC33E/PIC24E (family33e, implies family33f): DSRPAG/DSWPAG extended data space instead of
+     * PSVPAG/CORCON.PSV, TBLPAG at 0x54, INTCON1 at `intcon1_addr` (0x8C0), 4-level DO stack, 15-bit
+     * DO/REPEAT literals, CPBxx, CALL.L/GOTO.L, MUL to an accumulator, MULW, MOVPAG. */
+    uint8_t  family33e;
+    uint16_t dsrpag, dswpag, mstrpr;
+    uint16_t intcon1_addr;
+    uint16_t stack_base;    /* lowest valid stack address (RAM start): 0x0800, 0x1000 on the 33E */
+    uint16_t dcount_stk[3];
+    uint32_t dostart_stk[3], doend_stk[3];
     uint16_t intcon1_mask;
     uint16_t aivt_base;
     /* Y data space (MAC-class prefetches: X must lie outside it, Y inside; else address error).
