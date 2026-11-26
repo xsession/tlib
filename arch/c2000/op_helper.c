@@ -81,9 +81,16 @@ uint32_t HELPER(step)(CPUState *env, uint32_t index)
     s->pc = c2000_word_pc(start);
     uint32_t ev = c28_step(s, &c2000_bus);
     env->instructions_count_declaration = index + 1;
-    if(s->cycles > 1) {
-        /* RPT: the repeated instruction counts each iteration */
-        env->instructions_count_declaration += s->cycles - 1;
+    int repeated = s->cycles > 1;
+    if(repeated) {
+        /* RPT: the repeated instruction counts each iteration, within what is left of the CPU's instruction
+         * budget (the main loop computes limit - value unsigned and stops only on equality, so overshooting
+         * would let the core run on for ~2^32 instructions). The block ends here, so no later instruction of
+         * it overwrites the declaration. */
+        uint32_t room = env->instructions_count_limit > env->instructions_count_value
+                        ? env->instructions_count_limit - env->instructions_count_value : 0;
+        uint64_t total = (uint64_t)index + s->cycles;
+        env->instructions_count_declaration = (uint32_t)(total < room ? total : (room > index + 1 ? room : index + 1));
     }
     env->pc = c2000_bus_pc(s->pc);
     if(ev & C28_EV_IDLE) {
@@ -109,7 +116,7 @@ uint32_t HELPER(step)(CPUState *env, uint32_t index)
             return 0;   /* let the main loop take the interrupt */
         }
     }
-    return (ev & C28_EV_BRANCH) ? 0 : 1;
+    return (ev & C28_EV_BRANCH) || repeated ? 0 : 1;
 }
 
 void do_unaligned_access(CPUState *env, target_ulong vaddr, int access_type, int mmu_idx, uintptr_t retaddr)
