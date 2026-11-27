@@ -314,6 +314,14 @@ uint64_t tlib_get_executed_instructions()
 
 EXC_INT_0(uint64_t, tlib_get_executed_instructions)
 
+/* Instructions executed since the last time report, without reporting them (cheap time reads between syncs). */
+uint64_t tlib_peek_executed_instructions()
+{
+    return cpu->instructions_count_value;
+}
+
+EXC_INT_0(uint64_t, tlib_peek_executed_instructions)
+
 uint64_t tlib_get_total_executed_instructions()
 {
     return cpu->instructions_count_total_value;

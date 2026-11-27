@@ -469,7 +469,11 @@ static uint32_t test_exceptions_hpi(DisasContext *dc, const OpcodeArg arg[], con
 static void gen_load_store_alignment(DisasContext *dc, int shift, TCGv_i32 addr, bool no_hw_alignment)
 {
     if(!option_enabled(dc, XTENSA_OPTION_UNALIGNED_EXCEPTION)) {
-        tcg_gen_andi_i32(addr, addr, 0xFFFFFFFF << shift);
+        /* cores that handle unaligned accesses in hardware (e.g. the ESP32's LX6) access the given address;
+           the others ignore the low address bits */
+        if(!option_enabled(dc, XTENSA_OPTION_HW_ALIGNMENT) || no_hw_alignment) {
+            tcg_gen_andi_i32(addr, addr, 0xFFFFFFFF << shift);
+        }
     } else if(option_enabled(dc, XTENSA_OPTION_HW_ALIGNMENT) && no_hw_alignment) {
         int label = gen_new_label();
         TCGv_i32 tmp = tcg_temp_new_i32();
@@ -2008,7 +2012,12 @@ static void translate_s32c1i(DisasContext *dc, const OpcodeArg arg[], const uint
     tcg_gen_addi_i32(addr, arg[1].in, arg[2].imm);
     gen_load_store_alignment(dc, 2, addr, true);
     gen_check_atomctl(dc, addr);
-    tcg_gen_atomic_cmpxchg_i32_unsafe(arg[0].out, addr, cpu_SR[SCOMPARE1], tmp, dc->cring, MO_TEUL);
+    {
+        /* atomic on the host (see HELPER(s32c1i)); stores only when the comparison succeeds */
+        TCGv_i32 ring = tcg_const_i32(dc->cring);
+        gen_helper_s32c1i(arg[0].out, cpu_env, addr, tmp, cpu_SR[SCOMPARE1], ring);
+        tcg_temp_free(ring);
+    }
     tcg_temp_free(addr);
     tcg_temp_free(tmp);
 }
@@ -4618,6 +4627,22 @@ gen_translate_xsr(acchi) gen_translate_xsr(ccompare) gen_translate_xsr(dbreaka) 
          .translate = translate_rur,
          .par = (const uint32_t[]) { EXPSTATE },
          },
+        /* ESP32 double-precision helper user registers (F64R_LO/F64R_HI/F64S): plain state here */
+        {
+         .name = "rur.f64r_hi",
+         .translate = translate_rur,
+         .par = (const uint32_t[]) { 235 },
+         },
+        {
+         .name = "rur.f64r_lo",
+         .translate = translate_rur,
+         .par = (const uint32_t[]) { 234 },
+         },
+        {
+         .name = "rur.f64s",
+         .translate = translate_rur,
+         .par = (const uint32_t[]) { 236 },
+         },
         {
          .name = "rur.threadptr",
          .translate = translate_rur,
@@ -5637,6 +5662,21 @@ gen_translate_xsr(acchi) gen_translate_xsr(ccompare) gen_translate_xsr(dbreaka) 
          .name = "wur.expstate",
          .translate = translate_wur,
          .par = (const uint32_t[]) { EXPSTATE },
+         },
+        {
+         .name = "wur.f64r_hi",
+         .translate = translate_wur,
+         .par = (const uint32_t[]) { 235 },
+         },
+        {
+         .name = "wur.f64r_lo",
+         .translate = translate_wur,
+         .par = (const uint32_t[]) { 234 },
+         },
+        {
+         .name = "wur.f64s",
+         .translate = translate_wur,
+         .par = (const uint32_t[]) { 236 },
          },
         {
          .name = "wur.threadptr",

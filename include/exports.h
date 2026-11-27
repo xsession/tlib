@@ -18,6 +18,7 @@ int32_t tlib_atomic_memory_state_init(uintptr_t atomic_memory_state_ptr, int32_t
 int32_t tlib_store_table_init(uintptr_t store_table_ptr, uint8_t store_table_bits);
 void tlib_dispose(void);
 uint64_t tlib_get_executed_instructions(void);
+uint64_t tlib_peek_executed_instructions(void);
 void tlib_reset(void);
 int32_t tlib_execute(uint32_t max_insns);
 void tlib_request_translation_block_interrupt(int);

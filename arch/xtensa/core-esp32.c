@@ -34,5 +34,18 @@
 #define xtensa_modules xtensa_modules_esp32
 #include "core-esp32/xtensa-modules.c.inc"
 
-XtensaConfig esp32
-    __attribute__((unused)) = { .name = "esp32", .isa_internal = &xtensa_modules, .clock_freq_khz = 140000, DEFAULT_SECTIONS };
+/* clock_freq_khz is per nanosecond here, as for the ESP8266: the platform's cycle timer runs at 1 GHz, so
+   CCOUNT = ns * 480 / 1000; the Xtensa CPU divides that by 2/3/6 for 240/160/80 MHz (CycleCounterDivider, set by
+   the ESP32 DPORT model) and scales CCOMPARE to match (CompareTimeScale). */
+XtensaConfig esp32 __attribute__((unused)) = {
+    .name = "esp32",
+    .isa_internal = &xtensa_modules,
+    .clock_freq_khz = 480 /* see above */,
+    /* the LX6 single-precision FPU (with DIV0/RECIP0/SQRT0) is the "fpu" ISA, as in de233_fpu */
+    .opcode_translators =
+        (const XtensaOpcodeTranslators *[]) {
+                                             &xtensa_core_opcodes,
+                                             &xtensa_fpu_opcodes,
+                                             NULL, },
+    DEFAULT_SECTIONS
+};
