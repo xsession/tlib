@@ -2838,6 +2838,16 @@ static int get_phys_addr_mpu(CPUState *env, uint32_t address, int access_type, i
     tlib_printf(LOG_LEVEL_DEBUG, "MPU: Trying to access address 0x%X", address);
 #endif
 
+#ifdef TARGET_PROTO_ARM_M
+    //  ARMv6-M/ARMv7-M: accesses to the Private Peripheral Bus (SCS, MPU, NVIC, SysTick, debug) always use the
+    //  default memory map, whatever the MPU regions say (unprivileged accesses are left to the checks below).
+    if(!is_user && address >= 0xE0000000 && address < 0xE0100000) {
+        *prot = PAGE_READ | PAGE_WRITE;
+        *page_size = 0;
+        return TRANSLATE_SUCCESS;
+    }
+#endif
+
     for(n = env->number_of_mpu_regions - 1; n >= 0; n--) {
         if(!(env->cp15.c6_size_and_enable[n] & MPU_REGION_ENABLED_BIT)) {
             continue;
