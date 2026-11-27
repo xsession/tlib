@@ -1,33 +1,44 @@
 /*
- * AVR register accessor implementation.
- * Copyright (c) Antmicro
+ * AVR register access for C#.
+ *
+ * Copyright (c) Antmicro, (c) 2026 embeddyn contributors
  * This file is licensed under the MIT License.
  */
+#include <stdint.h>
 
 #include "cpu.h"
 #include "cpu_registers.h"
+#include "unwind.h"
 
-uint32_t *get_reg_pointer_32(int reg)
+uint32_t tlib_get_register_value_32(int reg)
 {
-    switch((AVRRegisters)reg)
-    {
-    case AVR_REG_R0:  case AVR_REG_R1:  case AVR_REG_R2:  case AVR_REG_R3:
-    case AVR_REG_R4:  case AVR_REG_R5:  case AVR_REG_R6:  case AVR_REG_R7:
-    case AVR_REG_R8:  case AVR_REG_R9:  case AVR_REG_R10: case AVR_REG_R11:
-    case AVR_REG_R12: case AVR_REG_R13: case AVR_REG_R14: case AVR_REG_R15:
-    case AVR_REG_R16: case AVR_REG_R17: case AVR_REG_R18: case AVR_REG_R19:
-    case AVR_REG_R20: case AVR_REG_R21: case AVR_REG_R22: case AVR_REG_R23:
-    case AVR_REG_R24: case AVR_REG_R25: case AVR_REG_R26: case AVR_REG_R27:
-    case AVR_REG_R28: case AVR_REG_R29: case AVR_REG_R30: case AVR_REG_R31:
-        return &cpu->r[reg];
-    case AVR_REG_PC:    return &cpu->pc;
-    case AVR_REG_SREG:  return &cpu->sreg;
-    case AVR_REG_SP:    return &cpu->sp;
-    case AVR_REG_RAMPZ: return &cpu->rampz;
-    case AVR_REG_EIND:  return &cpu->eind;
+    avr_state *s = &cpu->a;
+    switch(reg) {
+    case R0 ... R31: return s->r[reg];
+    case PC: return cpu->pc;
+    case SREG: return s->sreg;
+    case SP: return s->sp;
+    case RAMPZ: return s->rampz;
+    case EIND: return s->eind;
     default:
-        return NULL;
+        tlib_abortf("Read from undefined CPU register number %d detected", reg);
+        return 0;
     }
 }
+EXC_INT_1(uint32_t, tlib_get_register_value_32, int, reg)
 
-CPU_REGISTER_ACCESSOR(32)
+void tlib_set_register_value_32(int reg, uint32_t value)
+{
+    avr_state *s = &cpu->a;
+    switch(reg) {
+    case R0 ... R31: s->r[reg] = value & 0xFF; break;
+    case PC: cpu->pc = s->pc = value & ~1u; break;
+    case SREG: s->sreg = value & 0xFF; break;
+    case SP: s->sp = value & 0xFFFF; break;
+    case RAMPZ: s->rampz = value & 0xFF; break;
+    case EIND: s->eind = value & 0xFF; break;
+    default:
+        tlib_abortf("Write to undefined CPU register number %d detected", reg);
+    }
+}
+EXC_VOID_2(tlib_set_register_value_32, int, reg, uint32_t, value)
