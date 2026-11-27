@@ -746,6 +746,7 @@ extern XtensaConfig de212;
 extern XtensaConfig de233_fpu;
 extern XtensaConfig dsp3400;
 extern XtensaConfig esp32;
+extern XtensaConfig esp8266;
 extern XtensaConfig esp32s2;
 extern XtensaConfig esp32s3;
 extern XtensaConfig haswell;

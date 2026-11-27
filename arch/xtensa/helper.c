@@ -145,7 +145,7 @@ XtensaConfig *xtensa_finalize_config(const char *core_name)
     if(strcmp(core_name, X.name) == 0) \
         config = &X;
     TRY_SET_CONFIG(apollolake)
-    else TRY_SET_CONFIG(baytrail) else TRY_SET_CONFIG(cannonlake) else TRY_SET_CONFIG(dc233c) else TRY_SET_CONFIG(de212) else TRY_SET_CONFIG(de233_fpu) else TRY_SET_CONFIG(dsp3400) else TRY_SET_CONFIG(esp32) else TRY_SET_CONFIG(esp32s2) else TRY_SET_CONFIG(
+    else TRY_SET_CONFIG(baytrail) else TRY_SET_CONFIG(cannonlake) else TRY_SET_CONFIG(dc233c) else TRY_SET_CONFIG(de212) else TRY_SET_CONFIG(de233_fpu) else TRY_SET_CONFIG(dsp3400) else TRY_SET_CONFIG(esp32) else TRY_SET_CONFIG(esp8266) else TRY_SET_CONFIG(esp32s2) else TRY_SET_CONFIG(
         esp32s3) else TRY_SET_CONFIG(haswell) else TRY_SET_CONFIG(icelake) else TRY_SET_CONFIG(imx8) else TRY_SET_CONFIG(imx8m) else TRY_SET_CONFIG(sample_controller) else TRY_SET_CONFIG(test_kc705_be) else TRY_SET_CONFIG(test_mmuhifi_c3) else TRY_SET_CONFIG(tigerlake) else
     {
         tlib_abortf("Invalid Xtensa core name: %s", core_name);
