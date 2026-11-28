@@ -2218,6 +2218,9 @@ static void do_interrupt_v7m(CPUState *env)
         switch_v7m_security_state(env, secure_target);
     }
     switch_v7m_sp(env, false);
+    /* ExceptionTaken(): CONTROL.SPSEL of the target state is cleared, so a handler reads SPSEL = 0 (the return
+     * restores it from EXC_RETURN) */
+    env->v7m.control[env->secure] = FIELD_DP32(env->v7m.control[env->secure], V7M_CONTROL, SPSEL, 0);
     v7m_clear_active_fp_state_on_exception_entry(env);
 
     env->uncached_cpsr &= ~CPSR_IT;
@@ -2272,6 +2275,7 @@ static void do_interrupt_v7m(CPUState *env)
             switch_v7m_security_state(env, secure_target);
         }
         switch_v7m_sp(env, false);
+        env->v7m.control[env->secure] = FIELD_DP32(env->v7m.control[env->secure], V7M_CONTROL, SPSEL, 0);
         v7m_clear_active_fp_state_on_exception_entry(env);
         env->regs[14] = lr;
     }
