@@ -2069,6 +2069,10 @@ static void do_interrupt_v7m(CPUState *env)
         tlib_printf(LOG_LEVEL_DEBUG, "Spurious NVIC IRQ ignored");
         return;
     }
+    /* Taking an exception wakes the core. A WFI (or a branch to itself, which is translated as one) can set
+     * `wfi` in the same step in which the interrupt is taken, e.g. right after a store that raises the IRQ: the
+     * handler would then never run, because nothing is pending any more to clear `wfi` in cpu_has_work. */
+    env->wfi = 0;
 
     if(env->v7m.has_trustzone) {
         /* There are two most relevant bits here
