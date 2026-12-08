@@ -58,3 +58,45 @@ int32_t tlib_get_cpu_priority(void)
     return dspic30_cpu_priority(&cpu->d30);
 }
 EXC_INT_0(int32_t, tlib_get_cpu_priority)
+
+/* Debugger view of the core registers mapped into data space (W0-W15 up to DISICNT,
+ * INTCON1 and the dsPIC33E page registers): the 16-bit word at the even address ADDR,
+ * or -1 when the bus holds that address. */
+int32_t tlib_debug_read_core16(uint32_t addr)
+{
+    uint16_t v;
+    if(!dspic30_core_read16(&cpu->d30, addr, &v)) {
+        return -1;
+    }
+    return v;
+}
+EXC_INT_1(int32_t, tlib_debug_read_core16, uint32_t, addr)
+
+/* Writes a core register mapped into data space; returns 0 when the bus holds ADDR. */
+int32_t tlib_debug_write_core16(uint32_t addr, uint32_t value)
+{
+    return dspic30_core_write16(&cpu->d30, addr, (uint16_t)value);
+}
+EXC_INT_2(int32_t, tlib_debug_write_core16, uint32_t, addr, uint32_t, value)
+
+/* Debugger view of the program space visibility window: the ISA program address that data
+ * address ADDR reads through PSV (dsPIC30F/33F: CORCON.PSV and PSVPAG; dsPIC33E: DSRPAG
+ * 0x200-0x3FF), or -1 when ADDR is plain data space. */
+int32_t tlib_debug_psv_address(uint32_t addr)
+{
+    dspic30_state *s = &cpu->d30;
+    if(!(addr & 0x8000)) {
+        return -1;
+    }
+    if(s->family33e) {
+        if(s->dsrpag < 0x200) {
+            return -1;
+        }
+        return (int32_t)((((uint32_t)s->dsrpag & 0x1FF) << 15) | (addr & 0x7FFE));
+    }
+    if(!(s->corcon & D30_CORCON_PSV)) {
+        return -1;
+    }
+    return (int32_t)((((uint32_t)s->psvpag & 0xFF) << 15) | (addr & 0x7FFE));
+}
+EXC_INT_1(int32_t, tlib_debug_psv_address, uint32_t, addr)

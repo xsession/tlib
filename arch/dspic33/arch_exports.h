@@ -27,3 +27,11 @@ void tlib_raise_trap(int32_t n);
 
 /* Current CPU priority 0..15 (SR.IPL and CORCON.IPL3). */
 int32_t tlib_get_cpu_priority(void);
+
+/* Debugger view of the core registers mapped into data space: the word at the even address,
+ * or -1 when the bus holds it; the write returns 0 when the bus holds the address. */
+int32_t tlib_debug_read_core16(uint32_t addr);
+int32_t tlib_debug_write_core16(uint32_t addr, uint32_t value);
+
+/* The ISA program address a data address reads through PSV, or -1 for plain data space. */
+int32_t tlib_debug_psv_address(uint32_t addr);
