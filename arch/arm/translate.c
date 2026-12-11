@@ -7488,7 +7488,17 @@ static int do_coproc_insn(CPUState *env, DisasContext *s, uint32_t insn, int cpn
                 //  crm and op2 are concatenated to analyze them in a single switch-case. crm is multiplied by 100 to simplify
                 //  converting decimal crm and op2 to the case values; op2 is a 4-bit part so it never exceeds 15.
                 switch(ri->crm * 100 + ri->op2) {
-                    case 100:  //  crm=1, op2=0: ICIALLUIS, it's treated like ISB cause it often accompanies self-modifying code.
+                    case 100:  //  crm=1, op2=0: ICIALLUIS
+                    case 500:  //  crm=5, op2=0: ICIALLU
+                    {
+                        //  Drop translated code (on every core for the Inner Shareable form), then end the block
+                        //  without chaining like an ISB, which also applies other cores' dirty addresses.
+                        TCGv_i32 broadcast = tcg_const_i32(ri->crm == 1);
+                        gen_helper_flush_translation_cache(cpu_env, broadcast);
+                        tcg_temp_free_i32(broadcast);
+                        gen_isb(s);
+                        return 0;
+                    }
                     case 504:  //  crm=5, op2=4: CP15ISB
                         gen_isb(s);
                         return 0;

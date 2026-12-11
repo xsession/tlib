@@ -123,6 +123,9 @@ void tlib_profiler_announce_stack_pointer_change(uint64_t address, uint64_t old_
                                                  uint64_t current_instructions_count);
 void tlib_on_memory_access_event_enabled(int32_t value);
 void tlib_mass_broadcast_dirty(void *list_start, int size);
+/* An inner-shareable maintenance operation for the other cores: kind 0 = whole TLB, 1 = one TLB page,
+   2 = translated code (instruction cache invalidation) */
+void tlib_broadcast_tlb_flush(int32_t kind, uint64_t address);
 void *tlib_get_dirty_addresses_list(void *size);
 
 uint32_t tlib_is_in_debug_mode(void);

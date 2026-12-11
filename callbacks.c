@@ -122,6 +122,8 @@ DEFAULT_VOID_HANDLER4(void tlib_profiler_announce_stack_pointer_change, uint64_t
 
 DEFAULT_VOID_HANDLER2(void tlib_mass_broadcast_dirty, void *list_start, int32_t size)
 
+DEFAULT_VOID_HANDLER2(void tlib_broadcast_tlb_flush, int32_t kind, uint64_t address)
+
 DEFAULT_PTR_HANDLER1(void *tlib_get_dirty_addresses_list, void *size)
 
 DEFAULT_VOID_HANDLER1(void tlib_on_wfi_state_change, int32_t is_in_wfi)

@@ -1529,9 +1529,9 @@ static void init_excp_G2 (CPUState *env)
     env->excp_vectors[POWERPC_EXCP_DSTLB] = 0x00001200;
     env->excp_vectors[POWERPC_EXCP_IABR] = 0x00001300;
     env->excp_vectors[POWERPC_EXCP_SMI] = 0x00001400;
-    env->hreset_excp_prefix = 0x00000000UL;
+    env->hreset_excp_prefix = 0xFFF00000UL;
     /* Hardware reset vector */
-    env->hreset_vector = 0xFFFFFFFCUL;
+    env->hreset_vector = 0x00000100UL;
 }
 
 static void init_excp_e200 (CPUState *env)

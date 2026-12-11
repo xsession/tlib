@@ -52,6 +52,18 @@ void HELPER(invalidate_dirty_addresses_shared)(CPUState *env)
     }
 }
 
+//  Drop every translated block of this core, and with `broadcast` those of the other cores too. Instruction cache
+//  invalidation (ARM ICIALLU/ICIALLUIS) uses it: a store only marks translated code dirty when the storing core
+//  has translated that page itself, so code another core translated earlier would otherwise stay stale.
+//  The calling block must end without chaining (the ARM translator ends it like an ISB).
+void HELPER(flush_translation_cache)(CPUState *env, uint32_t broadcast)
+{
+    tb_flush(env);
+    if(broadcast && env->tb_broadcast_dirty) {
+        tlib_broadcast_tlb_flush(2, 0);
+    }
+}
+
 //  verify if there are instructions left to execute, update instructions count
 //  and trim the block and exit to the main loop if necessary
 uint32_t HELPER(prepare_block_for_execution)(void *tb)

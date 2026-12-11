@@ -88,7 +88,8 @@ void helper_store_asr(target_ulong val)
 
 void helper_store_sdr1(target_ulong val)
 {
-    ABORT_UNSUPPORTED_FEATURE;
+    //  hashed page table base (6xx/G2/e300): used by Linux on 603-class cores
+    ppc_store_sdr1(env, val);
 }
 
 void helper_store_tbl(target_ulong val) { }
@@ -173,32 +174,32 @@ void helper_store_booke_tsr(target_ulong val) { }
 
 void helper_store_ibatu(uint32_t nr, target_ulong val)
 {
-    //  ppc_store_ibatu(env, nr, val);
+    ppc_store_ibatu(env, nr, val);
 }
 
 void helper_store_ibatl(uint32_t nr, target_ulong val)
 {
-    //    ppc_store_ibatl(env, nr, val);
+    ppc_store_ibatl(env, nr, val);
 }
 
 void helper_store_dbatu(uint32_t nr, target_ulong val)
 {
-    //  ppc_store_dbatu(env, nr, val);
+    ppc_store_dbatu(env, nr, val);
 }
 
 void helper_store_dbatl(uint32_t nr, target_ulong val)
 {
-    //  ppc_store_dbatl(env, nr, val);
+    ppc_store_dbatl(env, nr, val);
 }
 
 void helper_store_601_batl(uint32_t nr, target_ulong val)
 {
-    //    ppc_store_ibatl_601(env, nr, val);
+    ppc_store_ibatl_601(env, nr, val);
 }
 
 void helper_store_601_batu(uint32_t nr, target_ulong val)
 {
-    //  ppc_store_ibatu_601(env, nr, val);
+    ppc_store_ibatu_601(env, nr, val);
 }
 
 /*****************************************************************************/
@@ -3643,6 +3644,11 @@ void arch_raise_mmu_fault_exception(CPUState *env, int errcode, int access_type,
     TranslationBlock *tb;
     uintptr_t pc;
 
+    if(access_type == ACCESS_INST_FETCH && env->current_tb == NULL) {
+        //  An instruction TLB miss or ISI found while looking up the next block (soft-TLB 6xx/G2 cores):
+        //  no block is executing, so leave without the block-finished hook, as the Arm port does.
+        cpu_loop_exit_without_hook(env);
+    }
     if(likely(retaddr)) {
         /* now we have a real cpu fault */
         pc = (uintptr_t)retaddr;

@@ -162,6 +162,23 @@ WRITE_FUNCTION(64, invalidate_on_asid, tlb_flush(env, value == 0, true));
 /* ??? This is like case 1, but ignores ASID.  */
 WRITE_FUNCTION(64, invalidate_single_on_mva, tlb_flush(env, 1, true));
 
+/* Inner Shareable variants: on a Cortex-A9/A15 MPCore the hardware broadcasts these to every core of the
+   cluster and Linux sends no IPI, so the other cores are told to flush too. */
+static inline void invalidate_inner_shareable(CPUState *env, bool single_page, uint64_t address, int flush_global)
+{
+    if(single_page) {
+        tlb_flush_page(env, address & TARGET_PAGE_MASK, true);
+    } else {
+        tlb_flush(env, flush_global, true);
+    }
+    tlib_broadcast_tlb_flush(single_page ? 1 : 0, address & TARGET_PAGE_MASK);
+}
+WRITE_FUNCTION(64, invalidate_all_is, invalidate_inner_shareable(env, false, 0, 0));
+WRITE_FUNCTION(64, invalidate_single_is, invalidate_inner_shareable(env, true, value, 0));
+WRITE_FUNCTION(64, invalidate_on_asid_is, invalidate_inner_shareable(env, false, 0, value == 0));
+/* by MVA for all ASIDs: like the local variant, a full flush here and on the other cores */
+WRITE_FUNCTION(64, invalidate_single_on_mva_is, invalidate_inner_shareable(env, false, value, 1));
+
 static inline void set_c3(CPUState *env, uint64_t val)
 {
     env->cp15.c3 = val;
@@ -559,7 +576,7 @@ static ARMCPRegInfo general_coprocessor_registers[] = {
 
     // crn == 7
     // The params are:  name           cp, op1, crn, crm, op2,  el,  extra_type, ...
-    ARM32_CP_REG_DEFINE(ICIALLU,       15,   0,   7,   5,   0,   1,  WO | IGNORED) // Instruction Cache Invalidate All to PoU
+    ARM32_CP_REG_DEFINE(ICIALLU,       15,   0,   7,   5,   0,   1,  WO | ARM_CP_BARRIER) // Instruction Cache Invalidate All to PoU
     ARM32_CP_REG_DEFINE(ICIMVAU,       15,   0,   7,   5,   1,   1,  WO | IGNORED) // Instruction Cache line Invalidate by VA to PoU
     ARM32_CP_REG_DEFINE(BPIALL,        15,   0,   7,   5,   6,   1,  WO | IGNORED) // Branch Predictor Invalidate All
     ARM32_CP_REG_DEFINE(BPIMVA,        15,   0,   7,   5,   7,   1,  WO | IGNORED) // Branch Predictor Invalidate by VA
@@ -922,10 +939,10 @@ static ARMCPRegInfo feature_thumb2ee_registers[] = {
 // See ARMv7A/R manual's full list of CP15 registers for VMSA (B3.17.2) for the ones marked as "Added as part of the Multiprocessing Extensions.".
 static ARMCPRegInfo feature_v7mp_mmu_registers[] = {
     // The params are:  name              cp, op1, crn, crm, op2,  el,  extra_type, ...
-    ARM32_CP_REG_DEFINE(TLBIALLIS,        15,   0,   8,   3,   0,   1,  WO, WRITEFN(invalidate_all))            // Invalidate entire unified TLB Inner Shareable
-    ARM32_CP_REG_DEFINE(TLBIMVAIS,        15,   0,   8,   3,   1,   1,  WO, WRITEFN(invalidate_single))         // Invalidate unified TLB entry by MVA and ASID, Inner Shareable
-    ARM32_CP_REG_DEFINE(TLBIASIDIS,       15,   0,   8,   3,   2,   1,  WO, WRITEFN(invalidate_on_asid))        // Invalidate unified TLB by ASID match Inner Shareable
-    ARM32_CP_REG_DEFINE(TLBIMVAAIS,       15,   0,   8,   3,   3,   1,  WO, WRITEFN(invalidate_single_on_mva))  // Invalidate unified TLB entry by MVA all ASID Inner Shareable
+    ARM32_CP_REG_DEFINE(TLBIALLIS,        15,   0,   8,   3,   0,   1,  WO, WRITEFN(invalidate_all_is))            // Invalidate entire unified TLB Inner Shareable
+    ARM32_CP_REG_DEFINE(TLBIMVAIS,        15,   0,   8,   3,   1,   1,  WO, WRITEFN(invalidate_single_is))         // Invalidate unified TLB entry by MVA and ASID, Inner Shareable
+    ARM32_CP_REG_DEFINE(TLBIASIDIS,       15,   0,   8,   3,   2,   1,  WO, WRITEFN(invalidate_on_asid_is))        // Invalidate unified TLB by ASID match Inner Shareable
+    ARM32_CP_REG_DEFINE(TLBIMVAAIS,       15,   0,   8,   3,   3,   1,  WO, WRITEFN(invalidate_single_on_mva_is))  // Invalidate unified TLB entry by MVA all ASID Inner Shareable
 
     ARM32_CP_REG_DEFINE(TLBIMVAA,         15,   0,   8,   7,   3,   1,  WO, WRITEFN(invalidate_single_on_mva))  // Invalidate unified TLB entries by MVA all ASID
 };
