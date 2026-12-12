@@ -132,6 +132,11 @@ uint32_t HELPER(step)(CPUState *env, uint32_t index)
     if(was_inhibited) {
         sequential = 0;
     }
+    /* a watchpoint hook or the debugger asked the CPU to stop: end the block after this instruction, so that the
+     * halt is reported at the instruction after the access (not at the end of the block) */
+    if(env->exit_request) {
+        sequential = 0;
+    }
     if(ev & AVR_EV_RETI) {
         tlib_avr_reti();
     }
@@ -144,6 +149,7 @@ uint32_t HELPER(step)(CPUState *env, uint32_t index)
             env->sleeping = 1;
             env->wfi = 1;
             tlib_on_cpu_power_down();
+            env->exception_index = EXCP_WFI;     /* leave the execution loop until an interrupt */
             cpu_loop_exit(env);
         }
     }
