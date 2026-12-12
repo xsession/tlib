@@ -3594,13 +3594,16 @@ inline int get_phys_addr(CPUState *env, uint32_t address, bool is_secure, int ac
      * Generally it's a little tricky because in case no region was matched we still need to know
      * whether there are no regions on the whole page.
      *
-     * `TARGET_PAGE_SIZE` is used as default for IDAU/SAU so that the final `page_size` isn't
-     * changed if security attribution check wasn't performed.
+     * The IDAU/SAU default is "no limit", so that the final `page_size` isn't changed if security
+     * attribution check wasn't performed. (A `TARGET_PAGE_SIZE` default clamped every MMU mapping to
+     * 1 KB: the TLB then never saw 4 KB pages or sections, so `tlb_flush_page` on a TLBIMVA dropped
+     * only the first 1 KB of a page and the rest kept its old translation. Linux's kmap_local slots
+     * are remapped that way, and stores through them went to the previously mapped page.)
      *
      * The same goes for allowed permissions which are necessary in case security check differs
      * based on access type though in this case we can just modify permissions provided by MMU/MPU.
      */
-    target_ulong idau_sau_page_size = TARGET_PAGE_SIZE;
+    target_ulong idau_sau_page_size = (target_ulong)-1;
     int idau_sau_allowed_permissions = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
 
     int ret;
