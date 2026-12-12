@@ -1,7 +1,8 @@
 /*
  * AVR 8-bit CPU interpreter. Instruction semantics and cycle counts follow the AVR Instruction Set Manual
  * (DS40002198): "AVRe" timings for classic megaAVR parts (with the extra stack cycle of the 22-bit PC
- * parts) and "AVRxt" timings for megaAVR-0 / tinyAVR-0/1/2.
+ * parts), "AVRxt" timings for megaAVR-0 / tinyAVR-0/1/2 and "AVRrc" timings and encodings for the reduced core
+ * (ATtiny4/5/9/10/20/40/102/104). Loads from flash mapped into data space take one extra cycle (manual note 2).
  *
  * Copyright (c) 2026 embeddyn contributors
  * This file is licensed under the MIT License.
@@ -38,7 +39,7 @@ int avr_insn_words(uint16_t w)
 
 static int core_reg(avr_state *s, uint32_t a, uint32_t **p)
 {
-    if(!s->xt && a < 0x20) {
+    if(!s->xt && !s->rc && a < 0x20) {
         *p = &s->r[a];
         return 1;
     }
@@ -219,15 +220,27 @@ static void set_ptr(avr_state *s, int lo, uint16_t v)
 
 static void skip(avr_state *s, const avr_bus *bus)
 {
-    int words = avr_insn_words(fetch(s, bus, s->pc));
+    int words = s->rc ? 1 : avr_insn_words(fetch(s, bus, s->pc));
     s->pc += 2 * words;
     s->cycles += words;
 }
 
 /* call/ret/interrupt timing */
-static uint32_t call_cycles(avr_state *s, uint32_t classic, uint32_t xt)
+static uint32_t call_cycles(avr_state *s, uint32_t classic, uint32_t xt, uint32_t rc)
 {
-    return s->xt ? xt : classic + (s->pc22 ? 1 : 0);
+    return s->rc ? rc : s->xt ? xt : classic + (s->pc22 ? 1 : 0);
+}
+
+/* data load cycles: AVRrc loads from I/O take one cycle less (manual note 3); flash mapped into data space adds one */
+static uint32_t load_cycles(avr_state *s, uint32_t base, uint16_t a)
+{
+    if(s->rc && a < 0x40) {
+        base--;
+    }
+    if(s->flash_data_size && a >= s->flash_data_base && a < s->flash_data_base + s->flash_data_size) {
+        base++;
+    }
+    return base;
 }
 
 void avr_take_interrupt(avr_state *s, const avr_bus *bus, int vector)
@@ -253,6 +266,34 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
     s->last_insn = w;
     s->pc = start + 2;
     s->cycles = 1;
+
+    if(s->rc) {
+        /* register fields 0-15 name R16-R31 */
+        d5 |= 0x10;
+        r5 |= 0x10;
+        if((w & 0xFC00) == 0x0000 && w != 0) {
+            goto undef;     /* MOVW, MULS, MULSU, FMUL* */
+        }
+        if((w & 0xF000) == 0xA000) {    /* one-word LDS/STS: 1010 sk kk dddd kkkk, addresses 0x40-0xBF */
+            uint16_t a = (uint16_t)((w & 0x0F) | ((w >> 5) & 0x30) | ((w & 0x0100) ? 0x40 : 0x80));
+            if(w & 0x0800) {
+                avr_data_write(s, bus, a, (uint8_t)R(d5));
+                s->cycles = 1;
+            } else {
+                R(d5) = avr_data_read(s, bus, a);
+                s->cycles = 2;
+            }
+            goto done;
+        }
+        if((w & 0xD000) == 0x8000 && ((w & 7) | (w & 0x2C00))) {
+            goto undef;     /* LDD/STD with displacement */
+        }
+        if((w & 0xFC0F) == 0x9000 || (w & 0xFE0C) == 0x940C || (w & 0xFE0C) == 0x9004 || (w & 0xFE0E) == 0x9006
+           || (w & 0xFFEF) == 0x95C8 || (w & 0xFFEF) == 0x95E8 || (w & 0xFE00) == 0x9600
+           || (w & 0xFC00) == 0x9C00 || w == 0x9519 || w == 0x9419) {
+            goto undef;     /* LDS/STS (2 words), JMP, CALL, LPM, ELPM, SPM, ADIW, SBIW, MUL, EICALL, EIJMP */
+        }
+    }
 
     switch(w >> 12) {
     case 0x0:
@@ -325,10 +366,10 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
         uint16_t a = (uint16_t)(ptr(s, (w & 8) ? 28 : 30) + q);
         if(w & 0x0200) {
             avr_data_write(s, bus, a, (uint8_t)R(d5));
-            s->cycles = s->xt ? 1 : 2;
+            s->cycles = (s->xt || s->rc) ? 1 : 2;
         } else {
             R(d5) = avr_data_read(s, bus, a);
-            s->cycles = 2;
+            s->cycles = load_cycles(s, 2, a);
         }
         break;
     }
@@ -348,7 +389,7 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
                     s->cycles = 2;
                 } else {
                     R(d5) = avr_data_read(s, bus, a);
-                    s->cycles = s->xt ? 3 : 2;
+                    s->cycles = load_cycles(s, s->xt ? 3 : 2, a);
                 }
                 goto done;
             }
@@ -377,10 +418,10 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
             case 0xF:       /* PUSH/POP */
                 if(store) {
                     push8(s, bus, (uint8_t)R(d5));
-                    s->cycles = s->xt ? 1 : 2;
+                    s->cycles = (s->xt || s->rc) ? 1 : 2;
                 } else {
                     R(d5) = pop8(s, bus);
-                    s->cycles = 2;
+                    s->cycles = s->rc ? 3 : 2;
                 }
                 goto done;
             case 0x1: case 0x2: preg = 30; break;
@@ -394,7 +435,8 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
             }
             if(store) {
                 avr_data_write(s, bus, a, (uint8_t)R(d5));
-                s->cycles = s->xt ? 1 : 2;
+                /* AVRrc: ST -Rp takes 2 */
+                s->cycles = s->rc ? (((mode & 3) == 2) ? 2 : 1) : s->xt ? 1 : 2;
             } else {
                 /* the result of LD Rd,X+ with Rd in the pointer is undefined; the hardware writes Rd last */
                 uint8_t v = avr_data_read(s, bus, a);
@@ -404,7 +446,8 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
                     set_ptr(s, preg, a);
                 }
                 R(d5) = v;
-                s->cycles = 2;
+                /* AVRrc: LD Rd,Rp 1/2, LD Rd,Rp+ and LD Rd,-Rp 2/3 (I/O/SRAM) */
+                s->cycles = load_cycles(s, (s->rc && (mode & 3)) ? 3 : 2, a);
                 goto done;
             }
             if((mode & 3) == 1) {
@@ -422,14 +465,14 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
                     switch((w >> 4) & 0xF) {
                     case 0x0:   /* RET */
                         s->pc = pop_pc(s, bus);
-                        s->cycles = call_cycles(s, 4, 4);
+                        s->cycles = call_cycles(s, 4, 4, 6);
                         goto done;
                     case 0x1:   /* RETI */
                         s->pc = pop_pc(s, bus);
                         if(!s->xt) {
                             s->sreg |= AVR_SREG_I;
                         }
-                        s->cycles = call_cycles(s, 4, 4);
+                        s->cycles = call_cycles(s, 4, 4, 6);
                         ev |= AVR_EV_RETI | AVR_EV_INHIBIT;
                         goto done;
                     case 0x8: ev |= AVR_EV_SLEEP; goto done;
@@ -476,7 +519,7 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
                     }
                     push_pc(s, bus, s->pc);
                     s->pc = target << 1;
-                    s->cycles = call_cycles(s, 3, 2);
+                    s->cycles = call_cycles(s, 3, 2, 3);
                     goto done;
                 }
             } else {
@@ -510,7 +553,7 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
                 s->pc += 2;
                 if(low & 2) {
                     push_pc(s, bus, s->pc);
-                    s->cycles = call_cycles(s, 4, 3);
+                    s->cycles = call_cycles(s, 4, 3, 3);
                 } else {
                     s->cycles = 3;
                 }
@@ -593,7 +636,7 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
             switch((w >> 8) & 3) {
             case 0:     /* CBI */
                 avr_data_write(s, bus, a, (uint8_t)(avr_data_read(s, bus, a) & ~bit));
-                s->cycles = s->xt ? 1 : 2;
+                s->cycles = (s->xt || s->rc) ? 1 : 2;
                 break;
             case 1:     /* SBIC */
                 if(!(avr_data_read(s, bus, a) & bit)) {
@@ -602,7 +645,7 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
                 break;
             case 2:     /* SBI */
                 avr_data_write(s, bus, a, (uint8_t)(avr_data_read(s, bus, a) | bit));
-                s->cycles = s->xt ? 1 : 2;
+                s->cycles = (s->xt || s->rc) ? 1 : 2;
                 break;
             case 3:     /* SBIS */
                 if(avr_data_read(s, bus, a) & bit) {
@@ -635,7 +678,7 @@ uint32_t avr_step(avr_state *s, const avr_bus *bus)
         }
         if(w & 0x1000) {
             push_pc(s, bus, s->pc);
-            s->cycles = call_cycles(s, 3, 2);
+            s->cycles = call_cycles(s, 3, 2, 3);
         } else {
             s->cycles = 2;
         }

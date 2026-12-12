@@ -50,3 +50,14 @@ void tlib_set_application_start(uint32_t base)
     cpu->pc = cpu->a.pc = base;
 }
 EXC_VOID_1(tlib_set_application_start, uint32_t, base)
+
+/* core variant of the configured device: 0 classic (AVRe/AVRe+), 1 AVRxt, 2 AVRrc; 0xFF: unknown device name */
+extern int avr_unknown_device;
+uint32_t tlib_get_core_variant(void)
+{
+    if(avr_unknown_device) {
+        return 0xFF;
+    }
+    return cpu->a.rc ? 2 : cpu->a.xt ? 1 : 0;
+}
+EXC_INT_0(uint32_t, tlib_get_core_variant)

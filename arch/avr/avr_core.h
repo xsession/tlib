@@ -48,6 +48,9 @@ typedef struct avr_state {
     /* configuration */
     uint32_t xt;            /* AVRxt (megaAVR-0/tinyAVR-0/1/2): own cycle table, registers not in data space,
                                interrupts do not clear SREG.I */
+    uint32_t rc;            /* AVRrc (reduced core, ATtiny4/5/9/10/20/40/102/104): R16-R31 only (register fields 0-15
+                               name R16-R31), no MUL/MOVW/ADIW/SBIW/LPM/JMP/CALL/LDD/STD, one-word LDS/STS for
+                               0x40-0xBF, own cycle table, registers not in data space */
     uint32_t pc22;          /* 22-bit PC (more than 128 KB flash): 3-byte return addresses */
     uint32_t has_rampz;     /* ELPM, RAMPZ at io_base+0x3B */
     uint32_t has_eind;      /* EIJMP/EICALL, EIND at io_base+0x3C */
