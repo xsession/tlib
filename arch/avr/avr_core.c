@@ -250,7 +250,9 @@ void avr_take_interrupt(avr_state *s, const avr_bus *bus, int vector)
         s->sreg &= ~AVR_SREG_I;
     }
     s->pc = s->vector_base + (uint32_t)vector * s->vector_size;
-    s->cycles = s->xt ? 5 : 4 + (s->pc22 ? 1 : 0);
+    /* classic: the manual gives 4 cycles from the flag; one of them overlaps the instruction before (a program of known
+     * length is 22 cycles longer with an interrupt whose own instructions take 19, measured on an ATmega328P) */
+    s->cycles = s->xt ? 5 : 3 + (s->pc22 ? 1 : 0);
 }
 
 uint32_t avr_step(avr_state *s, const avr_bus *bus)

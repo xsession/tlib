@@ -46,6 +46,7 @@ typedef struct CPUState {
     uint32_t tb_index;      /* position of the executing instruction in its block */
     uint32_t tb_icount;     /* the count the block header declared */
     uint32_t tb_flushed;    /* cycles of this block already added to the executed count (I/O accesses) */
+    uint32_t debt;          /* cycles that did not fit into the last time slice: they count in the next block */
     uint32_t io_end;        /* data addresses below this are I/O registers */
 
     CPU_COMMON

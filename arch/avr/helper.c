@@ -159,6 +159,7 @@ void cpu_reset(CPUState *env)
     env->tb_index = 0;
     env->tb_icount = 0;
     env->tb_flushed = 0;
+    env->debt = 0;
     env->io_end = device->io_end;
     env->wfi = 0;
 }

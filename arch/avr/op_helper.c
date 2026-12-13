@@ -88,7 +88,13 @@ static void declare(CPUState *env, uint32_t count, uint32_t minimum)
 {
     uint32_t r = room(env);
     if(count > r) {
-        count = r > minimum ? r : minimum;
+        uint32_t fits = r > minimum ? r : minimum;
+        if(count > fits) {
+            env->debt = count - fits;
+        }
+        count = fits;
+    } else {
+        env->debt = 0;
     }
     env->instructions_count_declaration = count;
 }
@@ -99,9 +105,18 @@ uint32_t HELPER(step)(CPUState *env, uint32_t index)
 {
     avr_state *s = &env->a;
     if(index == 0) {
-        env->tb_extra = 0;
+        env->tb_extra = env->debt;
+        env->debt = 0;
         env->tb_flushed = 0;
         env->tb_icount = env->instructions_count_declaration;
+        /* the previous instruction is still running when this time slice ends: nothing else starts in it */
+        uint32_t r = room(env);
+        if(env->tb_extra >= r && r > 0) {
+            env->debt = env->tb_extra - r;
+            env->tb_extra = 0;
+            env->instructions_count_declaration = r;
+            return 0;
+        }
     }
     env->tb_index = index;
     if(env->sleeping) {
@@ -197,6 +212,8 @@ int process_interrupt(int interrupt_request, CPUState *env)
     }
     if(interrupt_request & CPU_INTERRUPT_HARD) {
         avr_state *s = &env->a;
+        /* out of sleep the response takes longer (measured on an ATmega328P in idle mode) */
+        uint32_t wakes = env->sleeping && !env->a.xt ? 6 : 0;
         if(env->sleeping) {
             env->sleeping = 0;
             tlib_avr_wake();
@@ -209,7 +226,8 @@ int process_interrupt(int interrupt_request, CPUState *env)
             env->wfi = 0;
             /* the interrupt response cycles */
             uint32_t r = room(env);
-            uint32_t c = s->cycles < r ? s->cycles : r;
+            uint32_t c = s->cycles + wakes < r ? s->cycles + wakes : r;
+            env->debt += s->cycles + wakes - c;
             env->instructions_count_value += c;
             env->instructions_count_total_value += c;
             tlib_acknowledge_interrupt(vector);
