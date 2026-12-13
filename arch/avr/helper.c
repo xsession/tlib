@@ -49,8 +49,8 @@ static const avr_device devices[] = {
     { "atmega3209",  0x8000,    0x3FFF, 1, 0, 0, 0, 4, 0x4000, 0x8000,         0x2800 },
     { "atmega1608",  0x4000,    0x3FFF, 1, 0, 0, 0, 4, 0x4000, 0x4000,         0x2800 },
     { "atmega1609",  0x4000,    0x3FFF, 1, 0, 0, 0, 4, 0x4000, 0x4000,         0x2800 },
-    { "atmega808",   0x2000,    0x3FFF, 1, 0, 0, 0, 2, 0x4000, 0x2000,         0x2800 },
-    { "atmega809",   0x2000,    0x3FFF, 1, 0, 0, 0, 2, 0x4000, 0x2000,         0x2800 },
+    { "atmega808",   0x2000,    0x3FFF, 1, 0, 0, 0, 4, 0x4000, 0x2000,         0x2800 },
+    { "atmega809",   0x2000,    0x3FFF, 1, 0, 0, 0, 4, 0x4000, 0x2000,         0x2800 },
     /* tinyAVR, from the ATDF files of Microchip's ATtiny device pack (classic AVR8, AVR8X = AVRxt, AVR8L = AVRrc);
      * the last column marks AVRrc. Flash is mapped into data space at 0x8000 (AVRxt) or 0x4000 (AVRrc). */
     { "attiny10",   0x400,    0x005F, 0, 0, 0, 0, 2, 0x4000, 0x400,                 0x0040, 1 },
