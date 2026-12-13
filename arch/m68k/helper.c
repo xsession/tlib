@@ -15,6 +15,8 @@ void cpu_reset(CPUState *env)
     memset(s, 0, sizeof(*s));
     s->sr = 0x2700;
     s->last_vector = -1;
+    s->coldfire = env->coldfire;
+    s->mask = 0xFFFFFFFFu;
     s->pc = env->pc;
     env->irq_level = 0;
     env->nmi_pending = 0;
@@ -26,6 +28,7 @@ void cpu_reset(CPUState *env)
 int cpu_init(const char *cpu_model)
 {
     cpu->pc = 0;
+    cpu->coldfire = cpu_model && strncmp(cpu_model, "mcf", 3) == 0;
     cpu_reset(cpu);
     return 0;
 }

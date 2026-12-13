@@ -72,6 +72,18 @@ static void address_error(cpu32_state *s, uint32_t a, int size, int fc, int read
 
 static uint32_t rd(cpu32_state *s, bus_t *b, uint32_t a, int size, int fc)
 {
+    if(s->coldfire && size > 1 && (a & (uint32_t)(size - 1)) && fc != CPU32_FC_SUP_PROG && fc != CPU32_FC_USER_PROG) {
+        /* misaligned operands take several bus cycles */
+        if(a & 1) {
+            uint32_t v = 0;
+            for(int i = 0; i < size; i++) {
+                v = v << 8 | (b->read(b->ctx, a + (uint32_t)i, 1, fc) & 0xFF);
+            }
+            return v;
+        }
+        uint32_t h = b->read(b->ctx, a, 2, fc) & 0xFFFF;
+        return h << 16 | (b->read(b->ctx, a + 2, 2, fc) & 0xFFFF);
+    }
     if(size > 1 && (a & 1)) {
         address_error(s, a, size, fc, 1);
     }
@@ -80,6 +92,17 @@ static uint32_t rd(cpu32_state *s, bus_t *b, uint32_t a, int size, int fc)
 
 static void wr(cpu32_state *s, bus_t *b, uint32_t a, uint32_t v, int size, int fc)
 {
+    if(s->coldfire && size > 1 && (a & (uint32_t)(size - 1))) {
+        if(a & 1) {
+            for(int i = 0; i < size; i++) {
+                b->write(b->ctx, a + (uint32_t)i, v >> (8 * (size - 1 - i)) & 0xFF, 1, fc);
+            }
+        } else {
+            b->write(b->ctx, a, v >> 16, 2, fc);
+            b->write(b->ctx, a + 2, v & 0xFFFF, 2, fc);
+        }
+        return;
+    }
     if(size > 1 && (a & 1)) {
         address_error(s, a, size, fc, 0);
     }
@@ -149,6 +172,10 @@ static uint32_t pop32(cpu32_state *s, bus_t *b)
 
 void cpu32_set_sr(cpu32_state *s, uint16_t sr)
 {
+    if(s->coldfire) {
+        s->sr = sr & COLDFIRE_SR_MASK;      /* one stack pointer */
+        return;
+    }
     sr &= CPU32_SR_MASK;
     if((sr ^ s->sr) & CPU32_SR_S) {
         uint32_t t = s->a[7];
@@ -306,6 +333,9 @@ static uint32_t indexed(cpu32_state *s, bus_t *b, uint32_t base)
     uint16_t ext = fetch16(s, b);
     int r = (ext >> 12) & 7;
     uint32_t idx = (ext & 0x8000) ? s->a[r] : s->d[r];
+    if(s->coldfire && (ext & 0x0F00) != 0x0800 && (ext & 0x0F00) != 0x0A00 && (ext & 0x0F00) != 0x0C00) {
+        address_error(s, s->pc, 2, prog_fc(s), 1);      /* only long indexes, times 1, 2 or 4 */
+    }
     if(!(ext & 0x0800)) {
         idx = (uint32_t)(int32_t)(int16_t)idx;
     }
@@ -457,6 +487,19 @@ static void exception(cpu32_state *s, bus_t *b, int vector, int format, uint32_t
                       const fault_t *f)
 {
     uint16_t old = s->sr;
+    if(s->coldfire) {
+        uint32_t sp = s->a[7];
+        uint32_t status = !f || (vector != CPU32_VEC_ADDRESS_ERROR && vector != CPU32_VEC_BUS_ERROR) ? 0
+                          : (f->ssw & 3) == 2 ? 4 : (f->ssw & 0x40) ? 12 : 8;
+        s->sr = (uint16_t)((s->sr | CPU32_SR_S) & ~CPU32_SR_T1);
+        s->a[7] &= ~3u;
+        push32(s, b, pc);
+        push32(s, b, (4 + (sp & 3)) << 28 | (status >> 2) << 26 | (uint32_t)vector << 18 | (status & 3) << 16 | old);
+        s->pc = rd(s, b, s->vbr + (uint32_t)vector * 4, 4, CPU32_FC_SUP_DATA);
+        s->last_vector = vector;
+        s->state = CPU32_RUNNING;
+        return;
+    }
     cpu32_set_sr(s, (uint16_t)((s->sr | CPU32_SR_S) & ~(CPU32_SR_T0 | CPU32_SR_T1)));
     uint16_t fv = (uint16_t)(format << 12 | (vector * 4));
     if(format == 0xC) {
@@ -483,7 +526,7 @@ void cpu32_interrupt(cpu32_state *s, const cpu32_bus *b, int level, int vector)
     s->jump = &f;
     if(setjmp(f.jb) == 0) {
         exception(s, b, vector, 0, s->pc, 0, NULL);
-        s->sr = (uint16_t)((s->sr & ~CPU32_SR_I) | ((level & 7) << 8));
+        s->sr = (uint16_t)((s->sr & ~(CPU32_SR_I | (s->coldfire ? COLDFIRE_SR_M : 0))) | ((level & 7) << 8));
     } else {
         s->state = CPU32_HALTED;            /* a fault while stacking: double bus fault */
     }
@@ -550,7 +593,7 @@ static uint32_t shift(cpu32_state *s, uint32_t v, int size, int kind, int left, 
             xbit = c;
         }
     }
-    f = (c ? C : 0) | (vflag ? V : 0) | ((v & msb) ? N : 0) | (v ? 0 : Z);
+    f = (c ? C : 0) | (vflag && !s->coldfire ? V : 0) | ((v & msb) ? N : 0) | (v ? 0 : Z);
     if(kind == 3) {
         flags(s, N | Z | V | C, f);         /* RO: X not affected */
     } else {
@@ -608,6 +651,12 @@ static void mul_long(cpu32_state *s, bus_t *b, uint16_t op)
         r = (uint64_t)src * s->d[dl];
         over = (r >> 32) != 0;
     }
+    if(s->coldfire) {
+        if(wide) {
+            raise(s, CPU32_VEC_ILLEGAL);
+        }
+        over = 0;
+    }
     if(wide) {
         s->d[dh] = (uint32_t)(r >> 32);
         s->d[dl] = (uint32_t)r;
@@ -627,6 +676,21 @@ static void div_long(cpu32_state *s, bus_t *b, uint16_t op)
     if(src == 0) {
         flags(s, C, 0);
         raise(s, CPU32_VEC_ZERO_DIVIDE);
+    }
+    if(s->coldfire) {                               /* DIVS.L, DIVU.L; with another register REMS.L, REMU.L */
+        uint32_t x = s->d[dq], q, rem;
+        if(wide) {
+            raise(s, CPU32_VEC_ILLEGAL);
+        }
+        if(sign && x == 0x80000000u && src == 0xFFFFFFFFu) {
+            flags(s, N | Z | V | C, V);
+            return;
+        }
+        q = sign ? (uint32_t)((int32_t)x / (int32_t)src) : x / src;
+        rem = sign ? (uint32_t)((int32_t)x % (int32_t)src) : x % src;
+        s->d[dr] = dr != dq ? rem : q;
+        flags(s, N | Z | V | C, ((q & 0x80000000u) ? N : 0) | (q ? 0 : Z));
+        return;
     }
     if(sign) {
         int64_t dividend = wide ? (int64_t)((uint64_t)s->d[dr] << 32 | s->d[dq]) : (int64_t)(int32_t)s->d[dq];
@@ -1028,6 +1092,22 @@ static int movec(cpu32_state *s, bus_t *b, uint16_t op)
     int r = (ext >> 12) & 7;
     uint32_t *gen = (ext & 0x8000) ? &s->a[r] : &s->d[r];
     uint32_t *ctl;
+    if(s->coldfire) {
+        switch(ext & 0x0FFF) {
+        case 0x002: ctl = &s->cacr; break;
+        case 0x004: ctl = &s->acr0; break;
+        case 0x005: ctl = &s->acr1; break;
+        case 0x801: ctl = &s->vbr; break;
+        case 0xC04: ctl = &s->rambar; break;
+        case 0xC0F: ctl = &s->mbar; break;
+        default: raise(s, CPU32_VEC_ILLEGAL); return 0;
+        }
+        *ctl = ctl == &s->vbr ? *gen & 0xFFF00000u : *gen;
+        if(b->control) {
+            b->control(b->ctx, ext & 0x0FFF, *ctl);
+        }
+        return 0;
+    }
     switch(ext & 0x0FFF) {
     case 0x000: ctl = &s->sfc; break;
     case 0x001: ctl = &s->dfc; break;
@@ -1257,6 +1337,17 @@ static int group4(cpu32_state *s, bus_t *b, uint16_t op)
         case 0x4E73: {                              /* RTE */
             privilege(s);
             uint32_t sp = s->a[7];
+            if(s->coldfire) {
+                uint32_t w = rdd(s, b, sp, 4);
+                uint32_t to = rdd(s, b, sp + 4, 4);
+                if((w >> 28) < 4 || (w >> 28) > 7) {
+                    raise(s, CPU32_VEC_FORMAT);
+                }
+                s->a[7] = sp + 8 + (w >> 28) - 4;
+                cpu32_set_sr(s, (uint16_t)w);
+                s->pc = to;
+                return 0;
+            }
             uint16_t sr = (uint16_t)rdd(s, b, sp, 2);
             uint32_t pc = rdd(s, b, sp + 2, 4);
             uint16_t fv = (uint16_t)rdd(s, b, sp + 6, 2);
@@ -1536,8 +1627,233 @@ static int groupE(cpu32_state *s, bus_t *b, uint16_t op)
     return 1;
 }
 
+/* ---------------------------------------------------------------- ColdFire */
+
+/* The multiply-accumulate unit. MACSR: OMC 80, S/U 40, F/I 20, R/T 10, N 8, Z 4, V 2. */
+static void mac_flags(cpu32_state *s)
+{
+    s->macsr = (s->macsr & ~0x0Cu) | (s->acc & 0x80000000u ? 8 : 0) | (s->acc ? 0 : 4);
+}
+
+static uint32_t any_reg(cpu32_state *s, int r)
+{
+    return r < 8 ? s->d[r] : s->a[r - 8];
+}
+
+static void set_any(cpu32_state *s, int r, uint32_t v)
+{
+    if(r < 8) {
+        s->d[r] = v;
+    } else {
+        s->a[r - 8] = v;
+    }
+}
+
+static int mac(cpu32_state *s, bus_t *b, uint16_t op)
+{
+    int mode = (op >> 3) & 7, reg = op & 7;
+    if(op & 0x0100) {                               /* moves from and to ACC, MACSR, MASK */
+        int which = (op >> 9) & 7;
+        uint32_t *r = which == 0 ? &s->acc : which == 4 ? &s->macsr : which == 6 ? &s->mask : NULL;
+        if(op == 0xA9C0) {
+            set_ccr(s, s->macsr & 0x0E);
+            return 0;
+        }
+        if(!r || (op & 0x40)) {
+            raise(s, CPU32_VEC_LINE_A);
+        }
+        if(op & 0x80) {
+            uint32_t v = *r;
+            if(r == &s->acc && (s->macsr & 0x60) == 0x60) {
+                v = v >= 0x7FFF8000u && v < 0x80000000u ? 0x7FFF : ((v + 0x8000) >> 16) & 0xFFFF;
+            }
+            set_any(s, op & 15, v);
+            return 1;
+        }
+        if(mode > 1 && !(mode == 7 && reg == 4)) {
+            raise(s, CPU32_VEC_LINE_A);
+        }
+        uint32_t v = read_ea(s, b, mode, reg, 4, M_ALL);
+        if(r == &s->mask) {
+            s->mask = v | 0xFFFF0000u;
+        } else if(r == &s->macsr) {
+            s->macsr = v & 0xFE;
+        } else {
+            s->acc = v;
+            s->macsr &= ~2u;
+            mac_flags(s);
+        }
+        return 1;
+    }
+    int load = (op & 0x80) != 0;
+    if(load ? mode < 2 || mode > 5 : (op & 0x30) != 0) {
+        raise(s, CPU32_VEC_LINE_A);
+    }
+    uint16_t ext = fetch16(s, b);
+    int rw = ((op >> 9) & 7) | (op & 0x40 ? 8 : 0);
+    int rx = load ? ext >> 12 : rw, ry = load ? ext & 15 : op & 15;
+    uint32_t x = any_reg(s, rx), y = any_reg(s, ry), loaded = 0;
+    int is_long = (ext & 0x0800) != 0, scale = (ext >> 9) & 3, subtract = (ext & 0x0100) != 0;
+    int fraction = (s->macsr & 0x20) != 0, is_unsigned = !fraction && (s->macsr & 0x40);
+    if(load) {
+        ea_t e = resolve(s, b, mode, reg, 4);
+        loaded = rd(s, b, ext & 0x20 ? e.addr & s->mask : e.addr, 4, e.fc);
+    }
+    if(!is_long) {
+        x = ext & 0x80 ? x >> 16 : x & 0xFFFF;
+        y = ext & 0x40 ? y >> 16 : y & 0xFFFF;
+        if(!is_unsigned) {
+            x = (uint32_t)(int32_t)(int16_t)x;
+            y = (uint32_t)(int32_t)(int16_t)y;
+        }
+    }
+    int64_t p, sum, low, high;
+    int over = 0;
+    if(fraction) {
+        p = (int64_t)(int32_t)x * (int32_t)y;
+        if(is_long) {
+            p = (p + ((s->macsr & 0x10) ? 0x40000000 : 0)) >> 31;
+        } else {
+            p *= 2;
+        }
+    } else if(is_unsigned) {
+        uint64_t u = (uint64_t)x * y;
+        u = scale == 1 ? u << 1 : scale == 3 ? u >> 1 : u;
+        if(u >> 33) {
+            over = 1;
+            u = 0x1FFFFFFFFull;
+        }
+        p = (int64_t)u;
+    } else {
+        p = (int64_t)(int32_t)x * (int32_t)y;
+        p = scale == 1 ? p * 2 : scale == 3 ? p >> 1 : p;
+    }
+    low = is_unsigned ? 0 : INT32_MIN;
+    high = is_unsigned ? 0xFFFFFFFFll : INT32_MAX;
+    over |= p < low || p > high;
+    sum = is_unsigned ? (int64_t)s->acc : (int64_t)(int32_t)s->acc;
+    sum = subtract ? sum - p : sum + p;
+    if(sum < low || sum > high || over) {
+        s->macsr |= 2;
+        if(s->macsr & 0x80) {
+            sum = (p < 0) == (subtract != 0) && !(is_unsigned && subtract) ? high : low;
+        }
+    }
+    s->acc = (uint32_t)sum;
+    mac_flags(s);
+    if(load) {
+        set_any(s, rw, loaded);
+    }
+    return 1;
+}
+
+/* is this first word an instruction of ISA_A? */
+static int coldfire_legal(uint16_t op)
+{
+    int mode = (op >> 3) & 7, reg = op & 7, ss = (op >> 6) & 3, opm = (op >> 6) & 7;
+    int simple = mode == 0 || (mode >= 2 && mode <= 5);         /* Dn and the modes with at most one extension word */
+    int immediate = mode == 7 && reg == 4;
+    switch(op >> 12) {
+    case 0x0:
+        if(op & 0x0100) {
+            return mode != 1;
+        }
+        if(((op >> 9) & 7) == 4) {
+            return simple;
+        }
+        return ((op >> 9) & 7) != 7 && ss == 2 && mode == 0;
+    case 0x1: case 0x2: case 0x3: {
+        int dm = (op >> 6) & 7, dr = (op >> 9) & 7;
+        int one = mode == 5 || (mode == 7 && reg == 2);
+        int more = mode == 6 || (mode == 7 && reg != 2);
+        int dst_more = dm == 6 || (dm == 7 && dr < 2);
+        if((op >> 12) == 1 && mode == 1) {
+            return 0;
+        }
+        return !(one && dst_more) && !(more && (dst_more || dm == 5));
+    }
+    case 0x4:
+        if((op & 0xFFF8) == 0x49C0) {
+            return 1;
+        }
+        if(op & 0x0100) {
+            return (op & 0x01C0) == 0x01C0;
+        }
+        switch((op >> 8) & 0xF) {
+        case 0x0: return mode == 0 && ss >= 2;
+        case 0x2: return ss != 3 || mode == 0;
+        case 0x4: return ss == 2 ? mode == 0 : ss == 3 && (mode == 0 || immediate);
+        case 0x6: return ss == 2 ? mode == 0 : ss == 3 && (mode == 0 || immediate);
+        case 0x8: return ss == 1 ? mode != 1 : ss == 2 ? mode == 0 : ss == 3 && (mode == 0 || mode == 2 || mode == 5);
+        case 0xA: return ss != 3 || op == 0x4AFC;
+        case 0xC: return ss < 2 ? simple : ss == 3 && (mode == 2 || mode == 5);
+        case 0xE:
+            if(ss >= 2) {
+                return 1;
+            }
+            return (op & 0xF0) == 0x40 || (op & 0xF8) == 0x50 || (op & 0xF8) == 0x58 || op == 0x4E71 || op == 0x4E72 || op == 0x4E73
+                   || op == 0x4E75 || op == 0x4E7B;
+        default: return 0;
+        }
+    case 0x5: return ss == 2 || (ss == 3 && (mode == 0 || op == 0x51FA || op == 0x51FB || op == 0x51FC));
+    case 0x6: return (op & 0xFF) != 0xFF;
+    case 0x7: return !(op & 0x0100);
+    case 0x8: case 0xC: return opm == 3 || opm == 7 || opm == 2 || (opm == 6 && mode > 1);
+    case 0x9: case 0xD: return opm == 7 || opm == 2 || (opm == 6 && mode != 1);
+    case 0xB: return opm == 7 || opm == 2 || (opm == 6 && mode != 1);
+    case 0xE: return ss == 2 && !(op & 0x10);
+    default: return 1;
+    }
+}
+
+static int coldfire_execute(cpu32_state *s, bus_t *b, uint16_t op, int *done)
+{
+    *done = 1;
+    if(!coldfire_legal(op)) {
+        if(op == 0x4ACC) {                          /* PULSE */
+            return 1;
+        }
+        if(op == 0x4AC8) {                          /* HALT: for the debug module; only a reset goes on */
+            privilege(s);
+            s->state = CPU32_HALTED;
+            return 0;
+        }
+        raise(s, CPU32_VEC_ILLEGAL);
+    }
+    switch(op >> 12) {
+    case 0xA: return mac(s, b, op);
+    case 0xF:
+        if((op & 0xFF38) == 0xF428) {               /* CPUSHL: the cache is not modelled */
+            privilege(s);
+            return 1;
+        }
+        if((op & 0xFFC0) == 0xFBC0) {               /* WDEBUG */
+            privilege(s);
+            fetch16(s, b);
+            read_ea(s, b, (op >> 3) & 7, op & 7, 4, (1 << 2) | (1 << 5));
+            return 1;
+        }
+        if((op & 0xFF00) == 0xFB00) {               /* WDDATA */
+            read_ea(s, b, (op >> 3) & 7, op & 7, size_of((op >> 6) & 3), M_MALT);
+            return 1;
+        }
+        raise(s, CPU32_VEC_LINE_F);
+        return 0;
+    default:
+        *done = 0;
+        return 1;
+    }
+}
+
 static int execute(cpu32_state *s, bus_t *b, uint16_t op)
 {
+    if(s->coldfire) {
+        int done;
+        int sequential = coldfire_execute(s, b, op, &done);
+        if(done) {
+            return sequential;
+        }
+    }
     switch(op >> 12) {
     case 0x0: return group0(s, b, op);
     case 0x1: case 0x2: case 0x3: move_group(s, b, op); return 1;
@@ -1595,7 +1911,7 @@ int cpu32_step(cpu32_state *s, const cpu32_bus *b)
     volatile int seq = 1;
     uint16_t sr_before = s->sr;
     int trace = (s->sr & CPU32_SR_T1) != 0;
-    int trace_flow = (s->sr & CPU32_SR_T0) != 0;
+    int trace_flow = !s->coldfire && (s->sr & CPU32_SR_T0) != 0;
     if(setjmp(f.jb) == 0) {
         s->ppc = s->pc;
         if(s->pc & 1) {
@@ -1622,12 +1938,14 @@ int cpu32_step(cpu32_state *s, const cpu32_bus *b)
             s->instructions++;
             if(vector == CPU32_VEC_ADDRESS_ERROR || vector == CPU32_VEC_BUS_ERROR) {
                 exception(s, b, vector, 0xC, s->ppc, s->ppc, &g);
+            } else if(s->coldfire) {
+                exception(s, b, vector, 0, restart_vector(vector) || vector == CPU32_VEC_ZERO_DIVIDE ? s->ppc : s->pc, 0, NULL);
             } else if(vector == CPU32_VEC_CHK || vector == CPU32_VEC_TRAPCC || vector == CPU32_VEC_ZERO_DIVIDE) {
                 exception(s, b, vector, 2, s->pc, s->ppc, NULL);
             } else {
                 exception(s, b, vector, 0, restart_vector(vector) ? s->ppc : s->pc, 0, NULL);
             }
-            if(trace && !restart_vector(vector) && vector >= CPU32_VEC_TRAP && vector < CPU32_VEC_TRAP + 16) {
+            if(trace && !s->coldfire && !restart_vector(vector) && vector >= CPU32_VEC_TRAP && vector < CPU32_VEC_TRAP + 16) {
                 /* TRAP #n with trace on: the trace exception follows (CPU32RM 6.3.x) */
                 exception(s, b, CPU32_VEC_TRACE, 2, s->pc, s->ppc, NULL);
             }
@@ -1758,8 +2076,14 @@ int cpu32_length(uint16_t (*read16)(void *ctx, uint32_t address), void *ctx, uin
         return add_ea(&l, mode, reg, size);
     case 0x6:
         return (op & 0xFF) == 0 ? 4 : (op & 0xFF) == 0xFF ? 6 : 2;
-    case 0x7: case 0xA:
+    case 0x7:
         return 2;
+    case 0xA:                                               /* ColdFire's MAC */
+        if(op & 0x0100) {
+            return (op & 0xBF) == 0x3C ? 6 : 2;
+        }
+        l.len = 4;
+        return (op & 0x80) ? add_ea(&l, mode, reg, 4) : 4;
     case 0xE:
         return ss == 3 ? add_ea(&l, mode, reg, 2) : 2;
     case 0xF:

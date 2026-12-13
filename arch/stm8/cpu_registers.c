@@ -1,39 +1,38 @@
-/*
- * STM8 register accessor.
- * XH/XL and YH/YL are split views of X/Y kept in scratch buffers.
- * Copyright (c) Antmicro
- * This file is licensed under the MIT License.
- */
+/* Copyright (c) 2026 embeddyn contributors; MIT License. */
+#include <stdint.h>
+
 #include "cpu.h"
-#include "cpu_registers.h"
+#include "unwind.h"
 
-static uint32_t scratch_xh, scratch_xl, scratch_yh, scratch_yl;
-
-static void sync_split_regs(void)
+uint32_t tlib_get_register_value_32(int reg)
 {
-    scratch_xh = (cpu->x >> 8) & 0xFF;
-    scratch_xl =  cpu->x       & 0xFF;
-    scratch_yh = (cpu->y >> 8) & 0xFF;
-    scratch_yl =  cpu->y       & 0xFF;
-}
-
-uint32_t *get_reg_pointer_32(int reg)
-{
-    sync_split_regs();
-    switch((STM8Registers)reg)
-    {
-    case STM8_REG_A:  return &cpu->a;
-    case STM8_REG_X:  return &cpu->x;
-    case STM8_REG_XH: return &scratch_xh;
-    case STM8_REG_XL: return &scratch_xl;
-    case STM8_REG_Y:  return &cpu->y;
-    case STM8_REG_YH: return &scratch_yh;
-    case STM8_REG_YL: return &scratch_yl;
-    case STM8_REG_SP: return &cpu->sp;
-    case STM8_REG_PC: return &cpu->pc;
-    case STM8_REG_CC: return &cpu->cc;
-    default:          return NULL;
+    stm8_state *s = &cpu->core;
+    switch(reg) {
+    case REG_PC: return cpu->pc;
+    case REG_A: return s->a;
+    case REG_X: return s->x;
+    case REG_Y: return s->y;
+    case REG_SP: return s->sp;
+    case REG_CC: return s->cc;
+    default:
+        tlib_abortf("Read from undefined CPU register number %d detected", reg);
+        return 0;
     }
 }
+EXC_INT_1(uint32_t, tlib_get_register_value_32, int, reg)
 
-CPU_REGISTER_ACCESSOR(32)
+void tlib_set_register_value_32(int reg, uint32_t value)
+{
+    stm8_state *s = &cpu->core;
+    switch(reg) {
+    case REG_PC: cpu->pc = value & 0xFFFFFF; break;
+    case REG_A: s->a = value & 0xFF; break;
+    case REG_X: s->x = value & 0xFFFF; break;
+    case REG_Y: s->y = value & 0xFFFF; break;
+    case REG_SP: s->sp = value & 0xFFFF; break;
+    case REG_CC: s->cc = value & 0xFF; break;
+    default:
+        tlib_abortf("Write to undefined CPU register number %d detected", reg);
+    }
+}
+EXC_VOID_2(tlib_set_register_value_32, int, reg, uint32_t, value)

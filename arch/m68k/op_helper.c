@@ -35,7 +35,12 @@ static void bus_reset(void *ctx)
     tlib_cpu32_reset_instruction();
 }
 
-const cpu32_bus cpu32_tlib_bus = { NULL, bus_read, bus_write, bus_reset };
+static void bus_control(void *ctx, uint32_t reg, uint32_t value)
+{
+    tlib_cpu32_control_register(reg, value);
+}
+
+const cpu32_bus cpu32_tlib_bus = { NULL, bus_read, bus_write, bus_reset, bus_control };
 
 void cpu32_update_irq(CPUState *env)
 {
@@ -91,7 +96,11 @@ uint32_t HELPER(step)(CPUState *env, uint32_t arg)
         sequential = 0;
     }
     if(s->state == CPU32_HALTED) {
-        tlib_printf(LOG_LEVEL_ERROR, "CPU32: double bus fault at 0x%08X, halted", start);
+        if(s->last_vector < 0) {
+            tlib_printf(LOG_LEVEL_INFO, "HALT instruction at 0x%08X", start);
+        } else {
+            tlib_printf(LOG_LEVEL_ERROR, "CPU32: double bus fault at 0x%08X, halted", start);
+        }
         env->wfi = 1;
         env->exception_index = EXCP_WFI;
         tlib_on_cpu_halted();

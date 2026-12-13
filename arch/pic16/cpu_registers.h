@@ -1,15 +1,20 @@
-#ifndef PIC16_CPU_REGISTERS_H
-#define PIC16_CPU_REGISTERS_H
+/* Copyright (c) 2026 embeddyn contributors; MIT License. */
+#pragma once
 
-typedef enum {
-    W          = 0,
-    PC         = 1,
-    STATUS_REG = 2,
-    FSR        = 3,
-    PCLATH     = 4,
-    INTCON_REG = 5,
-    OPTION_REG = 6,
-    PIC16_REGISTERS_COUNT = 7
-} PIC16Registers;
+#include "cpu-defs.h"
 
-#endif /* PIC16_CPU_REGISTERS_H */
+/* the order of the C# class */
+enum {
+    REG_W,
+    REG_PC,
+    REG_STATUS,
+    REG_FSR0,
+    REG_FSR1,
+    REG_BSR,
+    REG_PCLATH,
+    REG_STKPTR,
+};
+
+#define SP_REG                0
+#define RA                    0
+#define RETURN_ADDRESS_OFFSET 0

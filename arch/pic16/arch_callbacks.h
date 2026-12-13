@@ -1,8 +1,3 @@
+/* Copyright (c) 2026 embeddyn contributors; MIT License. See interp8/cpu_state.h. */
 #pragma once
-#include "callbacks.h"
-
-int32_t tlib_find_best_interrupt(void);
-void    tlib_acknowledge_interrupt(int32_t number);
-void    tlib_on_cpu_halted(void);
-void    tlib_on_cpu_power_down(void);
-void    tlib_wdt_clrwdt(void);
+#include "interp8/arch_callbacks.h"

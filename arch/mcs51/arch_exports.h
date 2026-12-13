@@ -1,6 +1,3 @@
+/* Copyright (c) 2026 embeddyn contributors; MIT License. See interp8/cpu_state.h. */
 #pragma once
-#include <stdint.h>
-
-void tlib_set_entry_point(uint32_t address);
-void tlib_clear_wfi(void);
-void tlib_set_wfi(void);
+#include "interp8/arch_exports.h"

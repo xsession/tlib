@@ -1,7 +1,2 @@
-#include "callbacks.h"
-#include "arch_callbacks.h"
-
-DEFAULT_INT_HANDLER1(int32_t tlib_find_best_interrupt, void)
-DEFAULT_VOID_HANDLER1(void tlib_acknowledge_interrupt, int32_t interrupt_number)
-DEFAULT_VOID_HANDLER0(void tlib_on_cpu_halted)
-DEFAULT_VOID_HANDLER0(void tlib_on_cpu_power_down)
+/* Copyright (c) 2026 embeddyn contributors; MIT License. See interp8/cpu_state.h. */
+#include "interp8/arch_callbacks.inc.c"

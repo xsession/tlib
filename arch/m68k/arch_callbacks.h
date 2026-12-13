@@ -16,3 +16,5 @@ void tlib_cpu32_stopped(int32_t lowPower);
 int32_t tlib_cpu32_acknowledge(int32_t level);
 /* The RESET instruction. */
 void tlib_cpu32_reset_instruction(void);
+/* ColdFire: MOVEC wrote a control register (0x801 VBR, 0xC04 RAMBAR, 0xC0F MBAR ...). */
+void tlib_cpu32_control_register(uint32_t reg, uint32_t value);

@@ -20,6 +20,9 @@
 #define CPU32_SR_T1 0x8000
 #define CPU32_SR_MASK 0xE71F    /* the bits that exist (no M bit on the CPU32) */
 
+#define COLDFIRE_SR_M    0x1000     /* a program's bit, cleared by an interrupt */
+#define COLDFIRE_SR_MASK 0xB71F
+
 /* function codes */
 #define CPU32_FC_USER_DATA 1
 #define CPU32_FC_USER_PROG 2
@@ -58,6 +61,8 @@ typedef struct cpu32_bus {
     void (*write)(void *ctx, uint32_t address, uint32_t value, int size, int fc);
     /* RESET instruction: the RESET line is driven for 512 clocks (may be NULL) */
     void (*reset_out)(void *ctx);
+    /* ColdFire: MOVEC wrote control register `reg` (may be NULL) */
+    void (*control)(void *ctx, uint32_t reg, uint32_t value);
 } cpu32_bus;
 
 typedef struct cpu32_state {
@@ -73,6 +78,10 @@ typedef struct cpu32_state {
     int32_t state;              /* CPU32_RUNNING ... */
     int32_t last_vector;        /* the last exception the step took (vector number), -1 none */
     uint32_t instructions;
+    /* ColdFire (instruction set ISA_A with MAC and hardware divide, as the MCF5206e): set after a reset */
+    int32_t coldfire;
+    uint32_t acc, macsr, mask;
+    uint32_t cacr, acr0, acr1, rambar, mbar;
     void *jump;                 /* not state: the step's fault handler */
 } cpu32_state;
 

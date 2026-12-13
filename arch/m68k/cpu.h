@@ -40,6 +40,7 @@ typedef struct CPUState {
     int32_t nmi_pending;        /* level 7 is edge sensitive: a rising edge to 7 */
     int32_t reset_pending;      /* fetch SSP (and the PC, unless it was set) from the vectors at the first step */
     int32_t pc_written;
+    int32_t coldfire;           /* the model is a ColdFire ("mcf..."), not a CPU32 */
 
     /* ******* CPU_COMMON starts here ******* */
 
