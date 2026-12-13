@@ -10,25 +10,36 @@
 #define HELPER_H
 #include "helper.h"
 
-/* ---- the core's memory callbacks: word address a is bus byte address 2a ---- */
+/* ---- the core's memory callbacks: word address a is bus byte address 2a ----
+ * With a memory access hook every access has to take the slow path, which tells the hook. */
+
+#define HOOKED unlikely(cpu->tlib_is_on_memory_access_enabled != 0)
 
 static uint16_t bus_rd16(void *ctx, uint32_t a)
 {
-    return (uint16_t)lduw_data(a << 1);
+    return HOOKED ? (uint16_t)__ldw_mmu(a << 1, cpu_mmu_index(cpu)) : (uint16_t)lduw_data(a << 1);
 }
 
 static void bus_wr16(void *ctx, uint32_t a, uint16_t v)
 {
+    if(HOOKED) {
+        __stw_mmu(a << 1, v, cpu_mmu_index(cpu));
+        return;
+    }
     stw_data(a << 1, v);
 }
 
 static uint32_t bus_rd32(void *ctx, uint32_t a)
 {
-    return (uint32_t)ldl_data(a << 1);
+    return HOOKED ? (uint32_t)__ldl_mmu(a << 1, cpu_mmu_index(cpu)) : (uint32_t)ldl_data(a << 1);
 }
 
 static void bus_wr32(void *ctx, uint32_t a, uint32_t v)
 {
+    if(HOOKED) {
+        __stl_mmu(a << 1, v, cpu_mmu_index(cpu));
+        return;
+    }
     stl_data(a << 1, v);
 }
 
@@ -98,6 +109,9 @@ uint32_t HELPER(step)(CPUState *env, uint32_t index)
         env->idle = 1;
         tlib_on_cpu_halted();
         cpu_loop_exit(env);
+    }
+    if(ev & C28_EV_IACK) {
+        tlib_c2000_iack(s->iack);
     }
     if(ev & C28_EV_BREAK) {
         tlib_c2000_estop(s->last_w1 == 0x7625 ? 0 : 1);

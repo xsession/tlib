@@ -49,6 +49,11 @@ static inline int c28_is_fpu_op(int op)
     return op >= OP_FIRST_FPU && op < OP_FIRST_VCU;
 }
 
+static inline int c28_is_tmu_op(int op)
+{
+    return op >= OP_MPY2PIF32 && op <= OP_QUADF32;
+}
+
 static inline int c28_is_vcu_op(int op)
 {
     return op >= OP_FIRST_VCU && op < OP_COUNT;

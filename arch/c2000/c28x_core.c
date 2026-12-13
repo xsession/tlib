@@ -520,10 +520,11 @@ uint32_t c28_pop32(c28_state *s, const c28_bus *b)
 
 void c28_reset(c28_state *s)
 {
-    uint8_t fpu = s->has_fpu, vcu = s->has_vcu;
+    uint8_t fpu = s->has_fpu, vcu = s->has_vcu, tmu = s->has_tmu;
     memset(s, 0, sizeof(*s));
     s->has_fpu = fpu;
     s->has_vcu = vcu;
+    s->has_tmu = tmu;
     s->sp = 0x0400;
     s->st1 = 0x080B;            /* INTM, DBGM, VMAP, M0M1MAP */
     s->pc = 0x3FFFC0;           /* the glue loads the reset vector */
@@ -640,6 +641,28 @@ static uint32_t shl_acc_flags(c28_state *s, uint32_t v, int n)
 
 static void exec_base(c28_state *s, const c28_bus *b, c28_insn *d, uint32_t pc, uint32_t *next, uint32_t *ev, int rpt_i);
 
+/* Cycles of the program-flow instructions (SPRU430), taken / not taken: TI's software delays (SysCtl_delay, DSP28x_usDelay) count on
+ * them. Everything else counts one cycle. */
+static uint32_t flow_cycles(int op, int taken)
+{
+    switch(op) {
+    case OP_B: case OP_SB: case OP_XB_COND: case OP_XCALL_COND: case OP_XRETC:
+        return taken ? 7 : 4;
+    case OP_BF: case OP_SBF_EQ: case OP_SBF_NEQ: case OP_SBF_TC: case OP_SBF_NTC:
+    case OP_LB_22: case OP_LB_XAR7: case OP_LC_22: case OP_LC_XAR7: case OP_LCR_22: case OP_LCR_XARN: case OP_FFC: case OP_LRETR:
+    case OP_XB_AL: case OP_XCALL_AL: case OP_XB_ARPN: case OP_XCALL_ARPN:
+        return 4;
+    case OP_BANZ: case OP_BAR_EQ: case OP_BAR_NEQ:
+    case OP_XBANZ_IND: case OP_XBANZ_INC: case OP_XBANZ_DEC: case OP_XBANZ_INC0: case OP_XBANZ_DEC0:
+    case OP_XBANZ_ARPN: case OP_XBANZ_INC_ARPN: case OP_XBANZ_DEC_ARPN: case OP_XBANZ_INC0_ARPN: case OP_XBANZ_DEC0_ARPN:
+        return taken ? 4 : 2;
+    case OP_LRET: case OP_LRETE: case OP_IRET: case OP_INTR: case OP_INTR_NMI: case OP_INTR_EMU: case OP_TRAP:
+        return 8;
+    default:
+        return 1;
+    }
+}
+
 uint32_t c28_step(c28_state *s, const c28_bus *b)
 {
     uint32_t pc = s->pc & C28_ADDR_MASK;
@@ -668,6 +691,10 @@ uint32_t c28_step(c28_state *s, const c28_bus *b)
             illegal(s, b, pc);
             return C28_EV_ILLEGAL | C28_EV_BRANCH;
         }
+        if(c28_is_tmu_op(d.op) && !s->has_tmu) {
+            illegal(s, b, pc);
+            return C28_EV_ILLEGAL | C28_EV_BRANCH;
+        }
         if(c28_is_fpu_op(d.op)) {
             c28_exec_fpu(s, b, &d, pc, &next, &ev, i);
         } else if(c28_is_vcu_op(d.op)) {
@@ -680,12 +707,11 @@ uint32_t c28_step(c28_state *s, const c28_bus *b)
             exec_base(s, b, &d, pc, &next, &ev, i);
         }
         if(ev & (C28_EV_ILLEGAL | C28_EV_INTR)) {
+            s->cycles = flow_cycles(d.op, 1);
             return ev | C28_EV_BRANCH;
         }
     }
-    if(reps > 1) {
-        s->cycles = reps;
-    }
+    s->cycles = reps > 1 ? (uint32_t)reps : flow_cycles(d.op, next != pc + words);
     /* repeat block */
     if((s->rb & (1u << 30)) && next == pc + words && ((next & 0x7F) == ((s->rb >> 16) & 0x7F))) {
         uint32_t rc = s->rb & 0xFFFF;
@@ -785,6 +811,8 @@ static void exec_base(c28_state *s, const c28_bus *b, c28_insn *d, uint32_t pc, 
         s->st1 &= ~C28_ST1_DBGM;
         return;
     case OP_IACK:
+        s->iack = (uint16_t)F('K');
+        *ev |= C28_EV_IACK;
         return;
     case OP_IDLE:
         s->st1 |= C28_ST1_IDLESTAT;
@@ -864,9 +892,6 @@ static void exec_base(c28_state *s, const c28_bus *b, c28_insn *d, uint32_t pc, 
     case OP_B:
         if(c28_cond(s, (int)F('C'))) {
             *next = pc + (uint32_t)(int16_t)K;
-            s->cycles = 7;
-        } else {
-            s->cycles = 4;
         }
         return;
     case OP_BF:

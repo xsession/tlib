@@ -19,5 +19,7 @@ void tlib_c2000_wake(void);
 int32_t tlib_c2000_vector(int32_t vec);
 /* ESTOP0 (0) / ESTOP1 (1): emulation stop (a no-op without a debugger). */
 void tlib_c2000_estop(int32_t which);
+/* IACK #value (starts CLA tasks when MCTL.IACKE is set). */
+void tlib_c2000_iack(int32_t value);
 /* RESET instruction (not used on the F2806x). */
 void tlib_c2000_reset_request(void);

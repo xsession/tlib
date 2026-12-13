@@ -231,6 +231,7 @@ void c28_exec_vcu(c28_state *s, const c28_bus *b, c28_insn *d, uint32_t pc, uint
         s->vcrc = c28_ld32(s, b, &l);
         return;
     case OP_VCRCCLR: s->vcrc = 0; return;
+    case OP_VNOP: return;
     case OP_VCRC8L: case OP_VCRC8H: case OP_VCRC16P1L: case OP_VCRC16P1H: case OP_VCRC16P2L: case OP_VCRC16P2H:
     case OP_VCRC32L: case OP_VCRC32H: {
         c28_resolve(s, F('L'), 1, &l, 0);

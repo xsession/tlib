@@ -70,6 +70,7 @@
 #define C28_EV_ILLEGAL (1u << 3)   /* illegal instruction: ITRAP taken */
 #define C28_EV_BRANCH  (1u << 4)   /* control flow left the sequential path */
 #define C28_EV_INTR    (1u << 5)   /* an interrupt or trap was taken */
+#define C28_EV_IACK    (1u << 7)   /* IACK #16bit executed (the operand is in iack) */
 #define C28_EV_REPEAT  (1u << 6)   /* RPT/RPTB in progress: the same instruction runs again */
 
 /* Interrupt vector numbers (vector table entry, 2 words each) */
@@ -122,7 +123,8 @@ typedef struct c28_state {
     uint32_t vcrc;
     uint32_t vsm;              /* VSM1:VSM0 (VCU-I: not used, reads 0) */
     /* features */
-    uint8_t  has_fpu, has_vcu;
+    uint8_t  has_fpu, has_vcu, has_tmu;
+    uint16_t iack;                  /* operand of the last IACK */
     /* interrupt lines (bit n-1 = INTn) are latched into IFR by c28_raise() */
     uint32_t cycles;           /* cycles used by the last step */
     uint16_t last_w1, last_w2;

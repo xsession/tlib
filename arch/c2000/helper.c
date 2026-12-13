@@ -9,12 +9,13 @@
 #include "infrastructure.h"
 #include "arch_callbacks.h"
 
-static uint8_t has_fpu = 1, has_vcu = 1;
+static uint8_t has_fpu = 1, has_vcu = 1, has_tmu = 0;
 
 void c2000_reset_core(CPUState *env)
 {
     env->c28.has_fpu = has_fpu;
     env->c28.has_vcu = has_vcu;
+    env->c28.has_tmu = has_tmu;
     c28_reset(&env->c28);
     env->pc = c2000_bus_pc(env->c28.pc);
     env->nmi_pending = 0;
@@ -30,7 +31,15 @@ void cpu_reset(CPUState *env)
 int cpu_init(const char *cpu_model)
 {
     /* TMS320F2806x: C28x + FPU32 + VCU-I. Other models can switch the extensions off:
-     * "c28x" (fixed point only), "c28x-fpu" (no VCU). */
+     * "c28x" (fixed point only), "c28x-fpu" (no VCU). The TMU came with the F2837x and is in
+     * every later family: F28004x, F28002x, F28003x, F2838x, F280013x/15x, F28P6x. */
+    static const char *const tmu_models[] = { "c28x-tmu", "tms320f28004", "tms320f28002", "tms320f28003", "tms320f28001",
+                                              "tms320f2837", "tms320f2838", "tms320f28p" };
+    for(unsigned i = 0; cpu_model && i < sizeof(tmu_models) / sizeof(tmu_models[0]); i++) {
+        if(!strncmp(cpu_model, tmu_models[i], strlen(tmu_models[i]))) {
+            has_tmu = 1;
+        }
+    }
     if(cpu_model && !strcmp(cpu_model, "c28x")) {
         has_fpu = 0;
         has_vcu = 0;

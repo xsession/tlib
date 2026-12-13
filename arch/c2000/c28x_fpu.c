@@ -11,11 +11,18 @@
  * Copyright (c) 2026 embeddyn contributors
  * This file is licensed under the MIT License.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <fenv.h>
 #include <math.h>
 #include <string.h>
 
 #include "c28x_internal.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 #define F(ch) C28_F(d, ch)
 
@@ -102,6 +109,18 @@ static uint32_t farith(c28_state *s, int op, uint32_t a, uint32_t b)
     fesetround(old);
     if(ex || (isinf(r) && !isinf(x) && !isinf(y))) {
         s->stf |= C28_STF_LVF;
+    }
+    return fout(s, r, 1);
+}
+
+static uint32_t tmu_out(c28_state *s, double v)
+{
+    float r = (float)v;
+    if(isinf(r)) {
+        s->stf |= C28_STF_LVF;
+    } else if(v != 0.0 && fabs(v) < 1.1754943508222875e-38) {
+        s->stf |= C28_STF_LUF;
+        return 0;
     }
     return fout(s, r, 1);
 }
@@ -315,6 +334,62 @@ void c28_exec_fpu(c28_state *s, const c28_bus *b, c28_insn *d, uint32_t pc, uint
             s->stf |= C28_STF_LVF;
         }
         R[A] = fout(s, r, 1);
+        return;
+    }
+    /* TMU (type 0): correctly rounded results instead of the hardware's few-LSB error */
+    case OP_MPY2PIF32: case OP_DIV2PIF32: {
+        double v = d->op == OP_MPY2PIF32 ? fin(R[B]) * (2 * M_PI) : fin(R[B]) / (2 * M_PI);
+        R[A] = tmu_out(s, v);
+        return;
+    }
+    case OP_DIVF32: {
+        double n = fin(R[B]), q = fin(R[C]);
+        if(q == 0.0) {
+            s->stf |= C28_STF_LVF;
+            R[A] = signbit(n) ? 0xFF800000u : 0x7F800000u;
+            return;
+        }
+        R[A] = tmu_out(s, isinf(n) && isinf(q) ? INFINITY : n / q);
+        return;
+    }
+    case OP_SQRTF32: {
+        double v = fin(R[B]);
+        if(v < 0.0) {
+            s->stf |= C28_STF_LVF;
+            v = 0.0;
+        }
+        R[A] = tmu_out(s, sqrt(v));
+        return;
+    }
+    case OP_SINPUF32: case OP_COSPUF32: {
+        double v = fin(R[B]);
+        v = isinf(v) ? 0.0 : (v - trunc(v)) * (2 * M_PI);
+        R[A] = fout(s, (float)(d->op == OP_SINPUF32 ? sin(v) : cos(v)), 0);
+        return;
+    }
+    case OP_ATANPUF32: {
+        double v = fin(R[B]);
+        if(fabs(v) > 1.0) {
+            s->stf |= C28_STF_LVF;          /* the operand must be a ratio from QUADF32 */
+            v = v > 0 ? 1.0 : -1.0;
+        }
+        R[A] = tmu_out(s, atan(v) / (2 * M_PI));
+        return;
+    }
+    case OP_QUADF32: {
+        /* RaH quadrant (0, +-0.25, +-0.5), RbH ratio for ATANPUF32 of y = RcH, x = RdH */
+        double y = fin(R[C]), x = fin(R[D]), quadrant, ratio;
+        if(x == 0.0 && y == 0.0) {
+            quadrant = ratio = 0.0;
+        } else if(fabs(y) <= fabs(x)) {
+            quadrant = x >= 0.0 ? 0.0 : y >= 0.0 ? 0.5 : -0.5;
+            ratio = isinf(x) && isinf(y) ? (signbit(x) == signbit(y) ? 1.0 : -1.0) : y / x;
+        } else {
+            quadrant = y >= 0.0 ? 0.25 : -0.25;
+            ratio = -x / y;
+        }
+        R[A] = as_u((float)quadrant);
+        R[B] = tmu_out(s, ratio);
         return;
     }
     case OP_F32TOI16: R[A] = (uint32_t)(int32_t)(int16_t)f_to_i(fin(R[B]), -32768, 32767, 0); return;
